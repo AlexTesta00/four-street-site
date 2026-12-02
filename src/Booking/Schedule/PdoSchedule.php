@@ -12,6 +12,7 @@ use FourStreet\Booking\SlotTime;
 use FourStreet\Booking\Weekday;
 use FourStreet\Booking\WeeklySchedule;
 use FourStreet\Database\Database;
+use FourStreet\Database\Driver;
 use FourStreet\Database\Row;
 use FourStreet\Database\UtcDateTime;
 use PDOException;
@@ -29,9 +30,16 @@ use UnexpectedValueException;
  *
  * Valori che il pannello non avrebbe mai scritto sono un errore, come in PdoBookingRepository: mai un orario inventato.
  * Ogni segnaposto compare una volta sola per istruzione: MySQL, senza emulazione, non ne accetta di ripetuti.
+ *
+ * Il blocco dell'orario (lock()) è una riga tecnica fra le impostazioni, LOCK_KEY, che nessuna regola legge: le modifiche
+ * dell'orario la bloccano in esclusiva, le prenotazioni (PdoBookingRepository) in modo condiviso. Su MySQL e MariaDB
+ * blocca davvero solo una riga che c'è: per questo la prima modifica la scrive, e da lì resta.
  */
 final class PdoSchedule implements ScheduleStore
 {
+    /** La riga tecnica del blocco dell'orario, fra le impostazioni: le modifiche la bloccano, le prenotazioni la condividono. */
+    public const string LOCK_KEY = 'schedule_lock';
+
     /** La riga delle impostazioni che segna "l'orario sta nel database". */
     private const string SCHEDULE_KEY = 'schedule';
     private const string IN_DATABASE = 'database';
@@ -144,11 +152,21 @@ final class PdoSchedule implements ScheduleStore
         );
     }
 
-    public function lock(): void
+    public function lock(DateTimeImmutable $at): void
     {
-        // Una scrittura che non cambia nulla: su MySQL blocca la riga "schedule" (o, prima che ci sia, il punto dove
-        // andrebbe) fino alla fine della transazione; su SQLite la scrittura comincia subito e una seconda aspetta.
-        $this->database->execute('UPDATE booking_settings SET updated_at = updated_at WHERE name = :name', ['name' => self::SCHEDULE_KEY]);
+        // Una scrittura che non cambia nulla: su MySQL blocca in esclusiva la riga del blocco fino alla fine della
+        // transazione; su SQLite la scrittura comincia subito, e ogni altra scrittura (anche una prenotazione) aspetta.
+        $this->database->execute('UPDATE booking_settings SET updated_at = updated_at WHERE name = :name', ['name' => self::LOCK_KEY]);
+        // La prima volta la riga non c'è, e su MySQL l'UPDATE blocca solo il punto dove andrebbe, che non ferma nessuno:
+        // la si scrive, aspettando le prenotazioni che la leggono in quel momento (e quelle dopo aspettano questa).
+        // Nessuna lettura prima di qui: su MySQL l'istantanea delle letture comincia dopo il blocco.
+        $this->database->execute(
+            match ($this->database->driver()) {
+                Driver::Sqlite => 'INSERT OR IGNORE',
+                Driver::MySql => 'INSERT IGNORE',
+            } . ' INTO booking_settings (name, value, updated_by, updated_at) VALUES (:name, :value, NULL, :updated_at)',
+            ['name' => self::LOCK_KEY, 'value' => '1', 'updated_at' => UtcDateTime::format($at)],
+        );
         $this->forget();
     }
 

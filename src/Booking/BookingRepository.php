@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace FourStreet\Booking;
 
+use Closure;
 use DateTimeImmutable;
 use FourStreet\Account\FullName;
 
 /**
  * Le prenotazioni salvate. Le regole che devono valere anche con due richieste insieme (capienza,
  * una al giorno, al massimo N future, la stessa persona senza account una volta per fascia) le applicano
- * place() e placeGuest() in un passo solo, garantite dal database.
+ * place() e placeGuest() in un passo solo, garantite dal database. Con $recheck anche la fascia: la si ricontrolla
+ * dentro la transazione, sotto il blocco dell'orario, così una modifica dell'orario nello stesso istante non lascia
+ * una prenotazione in una fascia che non c'è più.
  */
 interface BookingRepository
 {
@@ -18,24 +21,28 @@ interface BookingRepository
      * Prenota per il cliente il primo posto libero della fascia, se ha ancora diritto a prenotare:
      * nessuna prenotazione attiva quel giorno e meno di $maxUpcoming future. Le prenotazioni dello stesso
      * cliente passano una alla volta; se un altro prende il posto nello stesso istante, si riprova con il
-     * successivo. Esiti: Booked, Full, AlreadyBooked, TooManyUpcoming.
+     * successivo. Esiti: Booked, Full, AlreadyBooked, TooManyUpcoming, oppure quello di $recheck.
      *
      * @param positive-int $capacity i posti della fascia
      * @param positive-int|null $maxUpcoming il massimo di prenotazioni future attive, oppure null senza limite
      * @param CreatedBy $createdBy chi la inserisce: il cliente stesso, oppure la palestra
+     * @param (Closure(): ?BookingResult)|null $recheck la fascia ricontrollata dentro la transazione, dopo il blocco
+     *                                                  condiviso dell'orario e prima di ogni altra lettura: null se si
+     *                                                  prenota ancora, altrimenti l'esito che dice perché no
      */
-    public function place(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy): BookingResult;
+    public function place(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy, ?Closure $recheck = null): BookingResult;
 
     /**
      * Prenota il primo posto libero della fascia per una persona senza account, inserita dalla palestra.
      * Lo stesso nome nella stessa fascia è la stessa persona: c'è già (AlreadyBooked con quella prenotazione).
      * Le prenotazioni inserite dallo stesso titolare passano una alla volta, così lo stesso modulo inviato
-     * due volte non scrive due righe. Esiti: Booked, Full, AlreadyBooked.
+     * due volte non scrive due righe. Esiti: Booked, Full, AlreadyBooked, oppure quello di $recheck.
      *
      * @param positive-int $capacity i posti della fascia
      * @param int $staffId il titolare che la inserisce
+     * @param (Closure(): ?BookingResult)|null $recheck come per place()
      */
-    public function placeGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now): BookingResult;
+    public function placeGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now, ?Closure $recheck = null): BookingResult;
 
     public function find(int $id): ?Booking;
 

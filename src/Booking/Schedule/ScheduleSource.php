@@ -26,4 +26,10 @@ interface ScheduleSource
 
     /** La settimana tipo di adesso: quella che vale da domani per i giorni senza un orario loro. */
     public function week(): WeeklySchedule;
+
+    /**
+     * Dimentica ciò che ha letto: la prossima lettura torna alla fonte. Le scritture lo fanno da sole; una prenotazione lo
+     * chiede dentro la sua transazione, per ricontrollare la fascia sull'orario di adesso.
+     */
+    public function forget(): void;
 }

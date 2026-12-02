@@ -1,0 +1,35 @@
+// Mutation testing delle prenotazioni (composer test:mutation): Infection cambia il codice di src/Booking un pezzo alla
+// volta (un < diventato <=, un controllo tolto…) e rilancia i test che coprono quella riga. Se i test passano lo stesso,
+// il "mutante" è sopravvissuto: un difetto lì non lo vedrebbe nessuno.
+//
+// Serve un driver di coverage (in CI: pcov). I test con processi separati (gruppo "processes": le gare fra richieste)
+// restano fuori: i processi non vedono il codice cambiato, e ogni mutante li rifarebbe partire per niente. Fuori anche
+// la suite pesante (gruppo "stress"): un --exclude-group dato qui sostituisce l'esclusione di phpunit.xml.dist, e
+// senza ripeterla ogni mutante rifarebbe centinaia di sequenze casuali.
+//
+// Le soglie stanno poco sotto la misura del 2 dicembre 2026 (PHP 8.3 con pcov, in un container): 2212 mutanti, 2013
+// uccisi dai test, 1 oltre il tempo massimo, 198 sopravvissuti, nessuno fuori dalla coverage; MSI e Covered MSI 91,05%.
+// Una regressione sotto il 90% fa fallire il controllo; quando i test ne uccidono di più, si alzano anche le soglie.
+{
+  $schema: "vendor/infection/infection/resources/schema.json",
+  source: {
+    directories: ["src/Booking"],
+  },
+  phpUnit: {
+    configDir: ".",
+  },
+  testFramework: "phpunit",
+  testFrameworkExtraArgs: "--exclude-group=processes --exclude-group=stress",
+  timeout: 60,
+  threads: "max",
+  logs: {
+    text: "coverage/infection.log",
+    summary: "coverage/infection-summary.log",
+    perMutator: "coverage/infection-per-mutator.md",
+  },
+  mutators: {
+    "@default": true,
+  },
+  minMsi: 90,
+  minCoveredMsi: 90,
+}

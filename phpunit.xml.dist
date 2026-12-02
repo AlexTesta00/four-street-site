@@ -2,6 +2,8 @@
 <!--
   Test PHP del sito. Il fuso orario predefinito è volutamente esotico (UTC+14):
   il codice deve usare sempre il fuso di config/site.php, mai quello della macchina.
+  Il gruppo "stress" (tests/Stress: tante sequenze casuali e tante gare fra processi) resta fuori dalla suite normale:
+  si lancia da solo con composer test:stress.
 -->
 <phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
@@ -27,7 +29,16 @@
         <testsuite name="feature">
             <directory>tests/Feature</directory>
         </testsuite>
+        <testsuite name="stress">
+            <directory>tests/Stress</directory>
+        </testsuite>
     </testsuites>
+
+    <groups>
+        <exclude>
+            <group>stress</group>
+        </exclude>
+    </groups>
 
     <source restrictNotices="true" restrictWarnings="true" ignoreIndirectDeprecations="true">
         <include>

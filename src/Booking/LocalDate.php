@@ -13,12 +13,18 @@ use Stringable;
  * Un giorno del calendario, senza ora né fuso: "2026-12-07". Le fasce sono giorni locali del sito
  * (Europe/Rome): il giorno di un istante si chiede con of(), l'istante di una fascia con at().
  * I conti sui giorni si fanno sul calendario, mai sommando 24 ore: il cambio dell'ora non li sposta.
+ * Si legge solo un anno di quattro cifre (tryFrom()), ma i conti possono uscirne: il lunedì prima del 0000-01-01 è
+ * "-0001-12-27", due mesi dopo il 9999-12-31 è "10000-03-01". Restano giorni veri, che si spostano e si confrontano
+ * come gli altri (un parametro ai bordi del calendario non diventa mai un errore): nessuna portata li accetta.
  */
 final readonly class LocalDate implements Stringable
 {
     private const string FORMAT = 'Y-m-d';
 
     private const string PATTERN = '/\A\d{4}-\d{2}-\d{2}\z/';
+
+    /** Anche gli anni nati dai conti: negativi, o di più di quattro cifre. */
+    private const string ANY_YEAR = '/\A(-?\d{4,})-(\d{2})-(\d{2})\z/';
 
     private function __construct(
         public string $value,
@@ -71,13 +77,10 @@ final readonly class LocalDate implements Stringable
      */
     public function calendarDay(): DateTimeImmutable
     {
-        $date = DateTimeImmutable::createFromFormat('!' . self::FORMAT, $this->value, self::utc());
-        if ($date === false) {
-            // tryFrom() e of() scrivono solo giorni validi: qui non si arriva.
-            throw new LogicException(sprintf('Giorno non valido: "%s".', $this->value));
-        }
+        [$year, $month, $day] = self::parts($this->value);
 
-        return $date;
+        // setDate() vale per ogni anno, anche quelli che createFromFormat() non legge ("-0001", "10000").
+        return (new DateTimeImmutable('@0'))->setTimezone(self::utc())->setDate($year, $month, $day);
     }
 
     public function equals(self $other): bool
@@ -87,18 +90,44 @@ final readonly class LocalDate implements Stringable
 
     public function isBefore(self $other): bool
     {
-        // AAAA-MM-GG si ordina come testo.
-        return strcmp($this->value, $other->value) < 0;
+        return $this->compare($other) < 0;
     }
 
     public function isAfter(self $other): bool
     {
-        return strcmp($this->value, $other->value) > 0;
+        return $this->compare($other) > 0;
     }
 
     public function __toString(): string
     {
         return $this->value;
+    }
+
+    /** Prima (negativo), lo stesso giorno (zero) o dopo (positivo). */
+    private function compare(self $other): int
+    {
+        // Fra due anni di quattro cifre (AAAA-MM-GG, dieci caratteri) l'ordine del testo è quello del calendario;
+        // un anno nato dai conti ("-0001", "10000") si confronta per numeri.
+        if (strlen($this->value) === 10 && strlen($other->value) === 10) {
+            return strcmp($this->value, $other->value);
+        }
+
+        return self::parts($this->value) <=> self::parts($other->value);
+    }
+
+    /**
+     * Anno, mese e giorno di un valore scritto da tryFrom(), of() o addDays().
+     *
+     * @return array{int, int, int}
+     */
+    private static function parts(string $value): array
+    {
+        if (preg_match(self::ANY_YEAR, $value, $parts) !== 1) {
+            // tryFrom(), of() e addDays() scrivono solo giorni così: qui non si arriva.
+            throw new LogicException(sprintf('Giorno non valido: "%s".', $value));
+        }
+
+        return [(int) $parts[1], (int) $parts[2], (int) $parts[3]];
     }
 
     private static function utc(): DateTimeZone

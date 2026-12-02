@@ -17,7 +17,8 @@ use SensitiveParameter;
  * L'ordine dei controlli è quello che serve a chi legge la risposta: prima se la fascia esiste e si
  * prenota ancora (calendario, senza database), poi le regole del cliente (una al giorno, al massimo
  * N future) e per ultimo i posti. In book() le regole del cliente e i posti li ricontrolla il database
- * in un passo solo, così due richieste insieme non li aggirano.
+ * in un passo solo, così due richieste insieme non li aggirano; e la fascia si ricontrolla dentro la stessa
+ * transazione, sull'orario riletto, così una modifica del titolare nello stesso istante non la lascia fuori dall'orario.
  */
 final readonly class SlotBooking
 {
@@ -75,12 +76,32 @@ final readonly class SlotBooking
         }
 
         $rules = $this->calendar->rules();
-        $result = $this->bookings->place($customer->id, $slot, $rules->capacity, $rules->maxUpcoming, $now, CreatedBy::Customer);
+        $result = $this->bookings->place(
+            $customer->id,
+            $slot,
+            $rules->capacity,
+            $rules->maxUpcoming,
+            $now,
+            CreatedBy::Customer,
+            fn(): ?BookingResult => $this->relocate($date, $time, $now),
+        );
         if ($result->status !== BookingStatus::Booked) {
             return $result;
         }
 
         return $result->withEmail($this->notifier->booked($customer, $result->booking(), $now));
+    }
+
+    /**
+     * Dentro la transazione della prenotazione, con l'orario bloccato: la fascia di nuovo, sull'orario riletto. Null se
+     * si prenota ancora; altrimenti perché no (il titolare ha appena chiuso il giorno o tolto la fascia).
+     */
+    private function relocate(LocalDate $date, SlotTime $time, DateTimeImmutable $now): ?BookingResult
+    {
+        $this->calendar->forget();
+        $slot = $this->locate($date, $time, $now);
+
+        return $slot instanceof BookingResult ? $slot : null;
     }
 
     /**

@@ -34,4 +34,7 @@ final readonly class FileSchedule implements ScheduleSource
     {
         return $this->rules->schedule;
     }
+
+    /** Il file non cambia mentre il sito risponde: non c'è nulla da dimenticare. */
+    public function forget(): void {}
 }

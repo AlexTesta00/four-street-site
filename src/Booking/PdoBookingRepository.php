@@ -8,7 +8,10 @@ use Closure;
 use DateTimeImmutable;
 use FourStreet\Account\EmailAddress;
 use FourStreet\Account\FullName;
+use FourStreet\Booking\Schedule\PdoSchedule;
+use FourStreet\Database\ConflictRetry;
 use FourStreet\Database\Database;
+use FourStreet\Database\Driver;
 use FourStreet\Database\Row;
 use FourStreet\Database\UtcDateTime;
 use LogicException;
@@ -26,10 +29,24 @@ use UnexpectedValueException;
  * lo stesso modulo inviato due volte trova la prima prenotazione. Il posto invece non si blocca: si prova
  * a scriverlo, e il vincolo UNIQUE (fascia, posto) ne fa passare uno solo. Chi perde riprova da capo,
  * in una transazione nuova (con MySQL in REPEATABLE READ una lettura nella stessa transazione non vedrebbe
- * il posto appena preso).
+ * il posto appena preso): un tentativo per posto basta, perché ogni posto perso l'ha preso un altro.
+ * Uno stallo invece non è un posto perso: su MariaDB due INSERT dello stesso posto si bloccano a vicenda quando
+ * nell'indice del posto c'è ancora la voce di una prenotazione disdetta (il controllo del duplicato la blocca in modo
+ * condiviso, con il punto dopo), e il database ne annulla una. Quella non ha fatto passi avanti: la rifà
+ * ConflictRetry, dopo una breve attesa, senza contarla fra i tentativi dei posti.
  * L'email della palestra (gym_email) cambia stato solo con un UPDATE condizionato allo stato di prima: la disdetta la
  * scrive in attesa, claimGymEmail() la prende (da in attesa o non partita), settleGymEmail() la chiude (da in invio).
  * Ogni segnaposto compare una volta sola per istruzione: MySQL, senza emulazione, non ne accetta di ripetuti.
+ *
+ * Con $recheck la fascia si ricontrolla dentro la transazione, con l'orario che una modifica del titolare non può
+ * cambiare finché la prenotazione non è scritta. L'ordine dei blocchi, sempre lo stesso: prima il blocco dell'orario in
+ * modo condiviso (su MySQL la riga PdoSchedule::LOCK_KEY, LOCK IN SHARE MODE: le prenotazioni non si aspettano fra
+ * loro, una modifica dell'orario aspetta quelle in corso e quelle nuove aspettano lei), poi la riga del cliente, poi
+ * le letture (su MySQL l'istantanea comincia qui, dopo i due blocchi: vede ogni modifica e ogni prenotazione dello
+ * stesso cliente passate prima). Chi aspetta l'orario non tiene ancora nessun blocco, e chi tiene l'orario non aspetta
+ * le prenotazioni dopo il suo primo passo: nessuno stallo nuovo fra prenotazioni e modifiche. Su SQLite basta il
+ * blocco della riga del cliente: è la prima scrittura, e da lì nessun'altra scrittura (una modifica dell'orario
+ * compresa) passa fino alla fine.
  */
 final readonly class PdoBookingRepository implements BookingRepository
 {
@@ -39,34 +56,29 @@ final readonly class PdoBookingRepository implements BookingRepository
     /** Le prenotazioni con la loro persona: per un cliente registrato nome ed email dell'account. */
     private const string WITH_PERSON = ', u.full_name AS full_name, u.email AS email FROM bookings b LEFT JOIN users u ON u.id = b.user_id';
 
-    /** Oltre a un tentativo per posto, un paio di riserva per gli stalli fra transazioni. */
+    /**
+     * Oltre a un tentativo per posto: quello che trova la fascia piena, e uno di riserva per un posto che una disdetta
+     * libera nel frattempo e un altro prende. Gli stalli non contano qui (ConflictRetry).
+     */
     private const int EXTRA_ATTEMPTS = 2;
 
     /** Violazione di un vincolo (qui: il posto appena preso da un altro, o la stessa persona appena inserita). */
     private const string INTEGRITY_VIOLATION = '23000';
 
-    /** Stallo fra due transazioni (MySQL): si riprova da capo. */
-    private const string SERIALIZATION_FAILURE = '40001';
-
-    /**
-     * MariaDB 11.6.2+ con innodb_snapshot_isolation (attivo di serie): "la riga è cambiata dopo la tua lettura".
-     * È lo stesso caso di una gara persa: si riprova da capo, in una transazione nuova.
-     */
-    private const int RECORD_CHANGED_SINCE_READ = 1020;
-
     public function __construct(
         private Database $database,
         private SeatChooser $seats = new FirstFreeSeat(),
+        private ConflictRetry $conflicts = new ConflictRetry(),
     ) {}
 
-    public function place(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy): BookingResult
+    public function place(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy, ?Closure $recheck = null): BookingResult
     {
-        return $this->retrying($slot, $capacity, fn(): ?BookingResult => $this->attemptForCustomer($userId, $slot, $capacity, $maxUpcoming, $now, $createdBy));
+        return $this->retrying($slot, $capacity, fn(): ?BookingResult => $this->attemptForCustomer($userId, $slot, $capacity, $maxUpcoming, $now, $createdBy, $recheck));
     }
 
-    public function placeGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now): BookingResult
+    public function placeGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now, ?Closure $recheck = null): BookingResult
     {
-        return $this->retrying($slot, $capacity, fn(): ?BookingResult => $this->attemptForGuest($guest, $slot, $capacity, $staffId, $now));
+        return $this->retrying($slot, $capacity, fn(): ?BookingResult => $this->attemptForGuest($guest, $slot, $capacity, $staffId, $now, $recheck));
     }
 
     public function find(int $id): ?Booking
@@ -234,7 +246,8 @@ final readonly class PdoBookingRepository implements BookingRepository
 
     /**
      * I tentativi di prendere un posto, ognuno in una transazione nuova: un tentativo dà null quando il posto
-     * scelto l'ha preso un altro nel frattempo, e il successivo rilegge tutto da capo.
+     * scelto l'ha preso un altro nel frattempo, e il successivo rilegge tutto da capo. Un tentativo che perde una gara
+     * senza perdere il posto (uno stallo) lo rifà ConflictRetry, e non conta.
      *
      * @param positive-int $capacity
      * @param Closure(): ?BookingResult $attempt
@@ -243,15 +256,7 @@ final readonly class PdoBookingRepository implements BookingRepository
     {
         $attempts = $capacity + self::EXTRA_ATTEMPTS;
         for ($tried = 1; $tried <= $attempts; ++$tried) {
-            try {
-                $result = $this->database->transaction($attempt);
-            } catch (PDOException $error) {
-                if (self::sqlState($error) === self::SERIALIZATION_FAILURE || ($error->errorInfo[1] ?? null) === self::RECORD_CHANGED_SINCE_READ) {
-                    continue;
-                }
-
-                throw $error;
-            }
+            $result = $this->conflicts->run(fn(): ?BookingResult => $this->database->transaction($attempt));
             if ($result !== null) {
                 return $result;
             }
@@ -265,11 +270,17 @@ final readonly class PdoBookingRepository implements BookingRepository
      *
      * @param positive-int $capacity
      * @param positive-int|null $maxUpcoming
+     * @param (Closure(): ?BookingResult)|null $recheck
      */
-    private function attemptForCustomer(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy): ?BookingResult
+    private function attemptForCustomer(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy, ?Closure $recheck): ?BookingResult
     {
+        $this->shareSchedule($recheck);
         // Prima di ogni lettura: da qui alla fine le altre prenotazioni di questo cliente aspettano.
         $this->lockUser($userId);
+        $refusal = $recheck === null ? null : $recheck();
+        if ($refusal !== null) {
+            return $refusal;
+        }
 
         $existing = $this->activeOn($userId, $slot->date);
         if ($existing !== null) {
@@ -286,12 +297,18 @@ final readonly class PdoBookingRepository implements BookingRepository
      * Un tentativo per una persona senza account, dentro la transazione.
      *
      * @param positive-int $capacity
+     * @param (Closure(): ?BookingResult)|null $recheck
      */
-    private function attemptForGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now): ?BookingResult
+    private function attemptForGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now, ?Closure $recheck): ?BookingResult
     {
+        $this->shareSchedule($recheck);
         // Come per i clienti, prima di ogni lettura: le prenotazioni inserite da questo titolare aspettano
         // (e su SQLite la transazione scrive da subito: una seconda aspetta invece di fallire).
         $this->lockUser($staffId);
+        $refusal = $recheck === null ? null : $recheck();
+        if ($refusal !== null) {
+            return $refusal;
+        }
 
         $existing = $this->guestIn($slot, $guest);
         if ($existing !== null) {
@@ -299,6 +316,20 @@ final readonly class PdoBookingRepository implements BookingRepository
         }
 
         return $this->insert($slot, $capacity, ['user_id' => null, 'guest_name' => $guest->value], CreatedBy::Admin, $now);
+    }
+
+    /**
+     * Il blocco condiviso dell'orario, la prima istruzione della transazione, quando la fascia si ricontrolla: su MySQL e
+     * MariaDB la riga PdoSchedule::LOCK_KEY (o, prima che una modifica la scriva, il punto dove andrà) fino alla fine della
+     * transazione. Su SQLite niente: la prima scrittura (lockUser()) ferma già ogni altra scrittura.
+     *
+     * @param (Closure(): ?BookingResult)|null $recheck
+     */
+    private function shareSchedule(?Closure $recheck): void
+    {
+        if ($recheck !== null && $this->database->driver() === Driver::MySql) {
+            $this->database->fetchOne('SELECT name FROM booking_settings WHERE name = :name LOCK IN SHARE MODE', ['name' => PdoSchedule::LOCK_KEY]);
+        }
     }
 
     /** Blocca la riga dell'utente in users fino alla fine della transazione: le sue prenotazioni passano una alla volta. */

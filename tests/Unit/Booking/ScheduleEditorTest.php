@@ -31,6 +31,7 @@ use FourStreet\Booking\Schedule\DayPlan;
 use FourStreet\Booking\Schedule\DayWrite;
 use FourStreet\Booking\Schedule\PdoSchedule;
 use FourStreet\Booking\Schedule\RulesChange;
+use FourStreet\Booking\Schedule\RulesEditor;
 use FourStreet\Booking\Schedule\ScheduleChange;
 use FourStreet\Booking\Schedule\ScheduleConflict;
 use FourStreet\Booking\Schedule\ScheduleEditor;
@@ -42,6 +43,7 @@ use FourStreet\Booking\Staff\GymEmailSender;
 use FourStreet\Booking\Weekday;
 use FourStreet\Booking\WeeklySchedule;
 use FourStreet\Config\SiteConfig;
+use FourStreet\Database\ConflictRetry;
 use FourStreet\Database\Database;
 use FourStreet\Http\Origin;
 use FourStreet\Mail\Mailer;
@@ -52,6 +54,7 @@ use FourStreet\Security\RateLimit\RateLimiter;
 use FourStreet\Tests\Support\CollectingReporter;
 use FourStreet\Tests\Support\InMemoryMailer;
 use FourStreet\Tests\Support\MovableClock;
+use FourStreet\Tests\Support\RecordingPause;
 use FourStreet\Tests\Support\SiteFixture;
 use FourStreet\Tests\Support\SlowMailer;
 use FourStreet\Tests\Support\TestDatabase;
@@ -74,6 +77,7 @@ use Throwable;
  */
 #[Group('database')]
 #[CoversClass(ScheduleEditor::class)]
+#[CoversClass(RulesEditor::class)]
 #[CoversClass(ChangePlan::class)]
 #[CoversClass(ChangeOutcome::class)]
 #[CoversClass(CancelledBooking::class)]
@@ -96,6 +100,9 @@ final class ScheduleEditorTest extends TestCase
 
     private User $staff;
 
+    /** Le attese prima di rifare una transazione che ha perso una gara: registrate, mai vere. */
+    private RecordingPause $pause;
+
     protected function setUp(): void
     {
         $this->clock = MovableClock::at('2026-11-25 08:00:00');
@@ -105,6 +112,7 @@ final class ScheduleEditorTest extends TestCase
         $this->site = SiteFixture::config();
         $this->schedule = new PdoSchedule($this->database, $this->site->booking);
         $this->staff = $this->user('titolare@example.test', 'Titolare Prova');
+        $this->pause = new RecordingPause();
     }
 
     public function testTheWeekChangesFromTomorrowAndLeavesTodayAndOwnTimesAlone(): void
@@ -381,19 +389,50 @@ final class ScheduleEditorTest extends TestCase
 
     public function testAChangeThatLosesARaceIsDoneAgainFromTheStart(): void
     {
-        $failures = [new ScheduleConflict('Gara persa.'), new PDOException('Stallo.')];
-        $failures[1]->errorInfo = ['40001', 1213, 'Deadlock found'];
+        // Cinque gare perse di fila: l'orario portato nel database nello stesso istante da un'altra richiesta, stalli, la
+        // riga cambiata dopo la lettura (MariaDB 11.6.2+). Ogni volta si rifà tutto da capo, dopo una breve attesa.
+        $failures = [new ScheduleConflict('Gara persa.'), self::deadlock(), self::changedSinceRead(), self::deadlock(), new ScheduleConflict('Gara persa.')];
         $store = self::failingStore($this->schedule, $failures);
 
         $outcome = $this->editor($store)->apply($this->staff, ScheduleChange::addTime(self::day('2026-12-09'), self::time('21:00')));
 
         self::assertSame(ChangeStatus::Applied, $outcome->status);
         self::assertSame(['07:00', '09:30', '12:30', '17:30', '18:30', '20:00', '21:00'], $this->times('2026-12-09'));
+        self::assertCount(5, $this->pause->waits, 'Un\'attesa prima di ogni nuovo tentativo (registrata: nessuna attesa vera).');
 
         $broken = new PDOException('Disco pieno.');
         $broken->errorInfo = ['HY000', 1021, 'Disk full'];
         $this->expectExceptionObject($broken);
         $this->editor(self::failingStore($this->schedule, [$broken]))->apply($this->staff, ScheduleChange::addTime(self::day('2026-12-10'), self::time('21:00')));
+    }
+
+    public function testARulesSaveThatLosesARaceIsDoneAgainFromTheStart(): void
+    {
+        // Due telefoni che salvano le regole insieme, la prima volta: su MySQL e MariaDB uno dei due va in stallo
+        // (o, su MariaDB 11.6.2+, trova la riga cambiata dopo la sua lettura) e si rifà da capo, anche più volte.
+        $deadlock = self::deadlock();
+        $changed = self::changedSinceRead();
+
+        $saved = $this->rulesEditor(self::failingStore($this->schedule, [$deadlock, $changed, $deadlock, $changed]))->save($this->staff, new RulesChange(null, 7, 30, 60, 2));
+
+        self::assertTrue($saved->saved);
+        self::assertSame([7, 30, 60, 2], $this->rules());
+        self::assertCount(4, $this->pause->waits);
+
+        // Una gara persa a ogni tentativo: l'errore arriva a chi ha chiamato, e nulla cambia.
+        try {
+            $this->rulesEditor(self::failingStore($this->schedule, array_fill(0, ConflictRetry::ATTEMPTS, $deadlock)))->save($this->staff, new RulesChange(null, 9, 0, 0, 6));
+            self::fail('Uno stallo a ogni tentativo: il salvataggio non riesce.');
+        } catch (PDOException $error) {
+            self::assertSame($deadlock, $error);
+        }
+        self::assertSame([7, 30, 60, 2], $this->rules());
+
+        // Un errore che non è una gara persa non si riprova.
+        $broken = new PDOException('Disco pieno.');
+        $broken->errorInfo = ['HY000', 1021, 'Disk full'];
+        $this->expectExceptionObject($broken);
+        $this->rulesEditor(self::failingStore($this->schedule, [$broken]))->save($this->staff, new RulesChange(null, 9, 0, 0, 6));
     }
 
     public function testChangesCountTowardsTheirOwnGenerousLimit(): void
@@ -456,9 +495,9 @@ final class ScheduleEditorTest extends TestCase
                 return $this->inner->closuresFrom($from);
             }
 
-            public function lock(): void
+            public function lock(DateTimeImmutable $at): void
             {
-                $this->inner->lock();
+                $this->inner->lock($at);
             }
 
             public function transaction(Closure $work): mixed
@@ -491,7 +530,14 @@ final class ScheduleEditorTest extends TestCase
 
             public function saveRules(RulesChange $rules, ?int $by, DateTimeImmutable $at): void
             {
-                $this->inner->saveRules($rules, $by, $at);
+                // Come una transazione che perde la gara dopo aver scritto: si annulla tutta.
+                $this->inner->transaction(function () use ($rules, $by, $at): void {
+                    $this->inner->saveRules($rules, $by, $at);
+                    $failure = array_shift($this->failures);
+                    if ($failure !== null) {
+                        throw $failure;
+                    }
+                });
             }
 
             public function forget(): void
@@ -524,7 +570,44 @@ final class ScheduleEditorTest extends TestCase
             new RateLimiter(new PdoRateLimitStore($this->database), new Fingerprinter(str_repeat('k', 32)), $this->clock),
             $dates,
             $this->clock,
+            new ConflictRetry($this->pause),
         );
+    }
+
+    /** Le regole salvate dal pannello, come le ricarica il sito con il limite dei tentativi del titolare. */
+    private function rulesEditor(ScheduleStore $store): RulesEditor
+    {
+        return new RulesEditor($store, new RateLimiter(new PdoRateLimitStore($this->database), new Fingerprinter(str_repeat('k', 32)), $this->clock), $this->clock, new ConflictRetry($this->pause));
+    }
+
+    /** Uno stallo, come lo dà PDO su MySQL e MariaDB. */
+    private static function deadlock(): PDOException
+    {
+        $error = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock');
+        $error->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock; try restarting transaction'];
+
+        return $error;
+    }
+
+    /** La riga cambiata dopo la lettura, come la dà MariaDB 11.6.2+ con innodb_snapshot_isolation. */
+    private static function changedSinceRead(): PDOException
+    {
+        $error = new PDOException('SQLSTATE[HY000]: General error: 1020 Record has changed since last read');
+        $error->errorInfo = ['HY000', 1020, 'Record has changed since last read in table \'booking_settings\''];
+
+        return $error;
+    }
+
+    /**
+     * Le regole in vigore lette da capo: giorni prenotabili, chiusura delle prenotazioni e delle disdette, massimo.
+     *
+     * @return list<int>
+     */
+    private function rules(): array
+    {
+        $rules = $this->calendar()->rules();
+
+        return [$rules->daysAhead, $rules->bookingClosesMinutesBefore, $rules->cancelClosesMinutesBefore, $rules->maxUpcoming];
     }
 
     /** Com'è l'email della palestra di quella prenotazione nel database: "pending", "sent"…, oppure null. */

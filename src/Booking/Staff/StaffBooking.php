@@ -36,6 +36,9 @@ use FourStreet\Security\RateLimit\RateLimiter;
  *   di prenotazioni future;
  * - per una persona senza account lo stesso nome nella stessa fascia è la stessa persona: è già inserita.
  *
+ * La fascia si ricontrolla dentro la transazione della prenotazione, sull'orario riletto, come per il cliente
+ * (SlotBooking): una modifica dell'orario dall'altro telefono nello stesso istante non la lascia fuori dall'orario.
+ *
  * Al cliente registrato arriva subito la stessa conferma con l'evento .ics, come se avesse prenotato lui, e la
  * prenotazione compare nel suo account. Ogni invio conta per il limite dei tentativi del titolare prima di ogni
  * controllo, compresa la ricerca dell'email: a limite superato un'email nota e una sconosciuta hanno la stessa
@@ -87,7 +90,7 @@ final readonly class StaffBooking
             return BookingResult::unknownCustomer($slot);
         }
 
-        $result = $this->bookings->place($customer->id, $slot, $this->calendar->rules()->capacity, null, $now, CreatedBy::Admin);
+        $result = $this->bookings->place($customer->id, $slot, $this->calendar->rules()->capacity, null, $now, CreatedBy::Admin, fn(): ?BookingResult => $this->relocate($date, $time, $now));
         if ($result->status !== BookingStatus::Booked) {
             return $result;
         }
@@ -107,9 +110,21 @@ final readonly class StaffBooking
             return $slot;
         }
 
-        $result = $this->bookings->placeGuest($guest, $slot, $this->calendar->rules()->capacity, $staff->id, $now);
+        $result = $this->bookings->placeGuest($guest, $slot, $this->calendar->rules()->capacity, $staff->id, $now, fn(): ?BookingResult => $this->relocate($date, $time, $now));
 
         return $result->status === BookingStatus::Booked ? $result->withEmail(EmailDelivery::NoAddress) : $result;
+    }
+
+    /**
+     * Dentro la transazione della prenotazione, con l'orario bloccato: la fascia di nuovo, sull'orario riletto. Null se
+     * si prenota ancora; altrimenti perché no (dall'altro telefono il titolare ha appena chiuso il giorno o tolto la fascia).
+     */
+    private function relocate(LocalDate $date, SlotTime $time, DateTimeImmutable $now): ?BookingResult
+    {
+        $this->calendar->forget();
+        $slot = $this->locate($date, $time, $now);
+
+        return $slot instanceof BookingResult ? $slot : null;
     }
 
     /** Il limite dei tentativi (prima di ogni controllo), poi la fascia: quella da prenotare, oppure l'esito che dice perché no. */

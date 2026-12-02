@@ -18,9 +18,9 @@ use FourStreet\Booking\Staff\GymEmailSender;
 use FourStreet\Booking\Staff\StaffThrottle;
 use FourStreet\Booking\Weekday;
 use FourStreet\Clock\Clock;
+use FourStreet\Database\ConflictRetry;
 use FourStreet\Security\RateLimit\RateLimiter;
 use FourStreet\Text\ItalianDateFormatter;
-use PDOException;
 
 /**
  * Le modifiche dell'orario fatte dal titolare: plan() dice come andrebbero adesso (si può? chi è prenotato dove
@@ -40,24 +40,17 @@ use PDOException;
  * Due modifiche del titolare insieme (due tocchi in fretta, due telefoni) passano una alla volta: apply() blocca
  * l'orario e solo dopo lo rilegge.
  *
- * La gara con un cliente che prenota nello stesso istante: chi prenota legge l'orario e poi scrive la prenotazione;
- * se la modifica del titolare cade proprio in mezzo (la durata di una transazione, millisecondi), la prenotazione resta
- * attiva in una fascia che non c'è più. Non sparisce di nascosto: il giorno del pannello la mostra "Fuori dall'orario"
- * (si disdice da lì) e il calendario del mese segna quel giorno. Chiudere del tutto la gara vorrebbe dire bloccare
- * l'orario a ogni prenotazione di ogni cliente, per un caso che il titolare vede comunque. Al contrario non succede mai:
- * si disdicono solo le prenotazioni che il titolare ha visto nella conferma.
+ * La gara con un cliente che prenota nello stesso istante: la prenotazione ricontrolla la fascia dentro la sua
+ * transazione, sotto lo stesso blocco dell'orario preso in modo condiviso (ScheduleStore::lock(),
+ * PdoBookingRepository). Le prenotazioni non si aspettano fra loro; una modifica dell'orario aspetta quelle in corso e
+ * poi le vede (le rivede il titolare nella conferma), e una prenotazione che arriva durante la modifica la aspetta e poi
+ * trova la fascia già sparita. Così nessuna prenotazione resta attiva in una fascia che non c'è più. Al contrario non
+ * succede mai: si disdicono solo le prenotazioni che il titolare ha visto nella conferma. Una prenotazione "Fuori
+ * dall'orario" (il giorno del pannello la mostra, e si disdice da lì) resta possibile solo per quelle scritte prima di
+ * questo blocco, o a mano nel database.
  */
 final readonly class ScheduleEditor
 {
-    /** Quante volte si rifà una modifica che ha perso una gara con un'altra transazione. */
-    private const int ATTEMPTS = 3;
-
-    /** Stallo fra due transazioni (MySQL). */
-    private const string SERIALIZATION_FAILURE = '40001';
-
-    /** MariaDB 11.6.2+ con innodb_snapshot_isolation: "la riga è cambiata dopo la tua lettura". */
-    private const int RECORD_CHANGED_SINCE_READ = 1020;
-
     /**
      * @param BookingCalendar $calendar il calendario sulla stessa fonte dell'orario ($schedule)
      * @param GymEmailSender $emails le email della palestra, lo stesso per tutta la richiesta (i suoi tetti valgono per tutti gli invii)
@@ -70,6 +63,7 @@ final readonly class ScheduleEditor
         private RateLimiter $limiter,
         private ItalianDateFormatter $dates,
         private Clock $clock,
+        private ConflictRetry $conflicts = new ConflictRetry(),
     ) {}
 
     /** Come andrebbe la modifica adesso, senza farla: l'orario si rilegge da capo. */
@@ -89,8 +83,8 @@ final readonly class ScheduleEditor
      * Le modifiche dell'orario passano una alla volta: la transazione comincia bloccando l'orario (ScheduleStore::lock()),
      * e solo dopo rilegge l'orario e rifà il piano. Così una modifica vale sull'orario lasciato da quella di prima
      * ("togli le 07:00" non rimette le 09:30 che un altro invio ha appena tolto) e disdice le prenotazioni di adesso.
-     * Una gara persa con un'altra transazione (uno stallo su MySQL, l'orario portato nel database nello stesso istante)
-     * annulla tutto e si rifà da capo.
+     * Una gara persa con un'altra transazione (uno stallo su MySQL, l'orario portato nel database nello stesso istante:
+     * ScheduleConflict) annulla tutto e si rifà da capo, dopo una breve attesa (ConflictRetry).
      *
      * @param string $confirmed le prenotazioni che il titolare ha visto e confermato; vuoto al primo invio
      */
@@ -113,21 +107,13 @@ final readonly class ScheduleEditor
     }
 
     /**
-     * applyLocked() in una transazione, rifatta da capo se perde una gara con un'altra (al più ATTEMPTS volte).
+     * applyLocked() in una transazione, rifatta da capo se perde una gara con un'altra (ConflictRetry).
      *
      * @return array{ChangePlan, list<RosterEntry>}|ChangeOutcome
      */
     private function inTransaction(User $staff, ScheduleChange $change, string $confirmed): array|ChangeOutcome
     {
-        for ($attempt = 1; ; ++$attempt) {
-            try {
-                return $this->schedule->transaction(fn(): array|ChangeOutcome => $this->applyLocked($staff, $change, $confirmed));
-            } catch (ScheduleConflict|PDOException $error) {
-                if ($attempt >= self::ATTEMPTS || ($error instanceof PDOException && !self::isConflict($error))) {
-                    throw $error;
-                }
-            }
-        }
+        return $this->conflicts->run(fn(): array|ChangeOutcome => $this->schedule->transaction(fn(): array|ChangeOutcome => $this->applyLocked($staff, $change, $confirmed)));
     }
 
     /**
@@ -138,7 +124,7 @@ final readonly class ScheduleEditor
      */
     private function applyLocked(User $staff, ScheduleChange $change, string $confirmed): array|ChangeOutcome
     {
-        $this->schedule->lock();
+        $this->schedule->lock($this->clock->now());
         $plan = $this->plan($change);
         if ($plan->isRefused()) {
             return ChangeOutcome::refused($plan);
@@ -513,14 +499,6 @@ final readonly class ScheduleEditor
         $year = $this->calendar->today($this->clock->now())->calendarDay()->format('Y');
 
         return $this->dates->format($date->calendarDay(), withYear: $date->calendarDay()->format('Y') !== $year, capitalize: false);
-    }
-
-    /** Una gara persa con un'altra transazione: la stessa che PdoBookingRepository riprova da capo. */
-    private static function isConflict(PDOException $error): bool
-    {
-        $info = $error->errorInfo ?? [];
-
-        return ($info[0] ?? null) === self::SERIALIZATION_FAILURE || ($info[1] ?? null) === self::RECORD_CHANGED_SINCE_READ;
     }
 
     /** "il lunedì", "la domenica". */

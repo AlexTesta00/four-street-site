@@ -55,6 +55,12 @@ final readonly class BookingCalendar
         return $this->schedule->day($day);
     }
 
+    /** Dimentica l'orario e le regole lette: la prossima domanda li rilegge (una prenotazione, dentro la sua transazione). */
+    public function forget(): void
+    {
+        $this->schedule->forget();
+    }
+
     /** L'istante dell'inaugurazione: prima non ci sono fasce. */
     public function opening(): DateTimeImmutable
     {

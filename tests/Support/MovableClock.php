@@ -47,4 +47,13 @@ final class MovableClock implements Clock
     {
         $this->now = new DateTimeImmutable($time, $this->now->getTimezone());
     }
+
+    /**
+     * Porta l'orologio a un istante preciso, anche nell'ora che il ritorno all'ora solare ripete (dove "02:30" sono due
+     * istanti), nel fuso in cui è stato creato.
+     */
+    public function set(DateTimeImmutable $moment): void
+    {
+        $this->now = $moment->setTimezone($this->now->getTimezone());
+    }
 }

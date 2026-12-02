@@ -33,12 +33,14 @@ use FourStreet\Booking\Weekday;
 use FourStreet\Booking\WeeklySchedule;
 use FourStreet\Config\ConfigValues;
 use FourStreet\Config\SiteConfig;
+use FourStreet\Database\ConflictRetry;
 use FourStreet\Database\Database;
 use FourStreet\Database\DatabaseConfig;
 use FourStreet\Database\Migration\Migrator;
 use FourStreet\Database\Row;
 use FourStreet\Database\UtcDateTime;
 use FourStreet\Tests\Support\MovableClock;
+use FourStreet\Tests\Support\RecordingPause;
 use FourStreet\Tests\Support\SiteFixture;
 use FourStreet\Tests\Support\TestDatabase;
 use LogicException;
@@ -76,6 +78,7 @@ use RuntimeException;
 #[UsesClass(EmailAddress::class)]
 #[UsesClass(FullName::class)]
 #[UsesClass(Database::class)]
+#[UsesClass(ConflictRetry::class)]
 #[UsesClass(DatabaseConfig::class)]
 #[UsesClass(Migrator::class)]
 #[UsesClass(Row::class)]
@@ -258,6 +261,38 @@ final class PdoBookingRepositoryTest extends TestCase
         $this->expectExceptionMessage('Nessun posto assegnato nella fascia 2026-12-07 18:30 dopo 7 tentativi.');
 
         (new PdoBookingRepository($this->database, $alwaysOne))->place($this->customer('b@example.com')->id, $slot, 5, null, $this->clock->now(), CreatedBy::Customer);
+    }
+
+    public function testDeadlocksAreDoneAgainWithoutUsingUpTheAttemptsForTheSeats(): void
+    {
+        // Su MariaDB venti prenotazioni dello stesso posto vanno in stallo a coppie, anche sette volte di fila per la
+        // stessa richiesta: uno stallo non è un posto perso, e non consuma i tentativi dei posti (cinque più due).
+        $slot = $this->slot('2026-12-07', '18:30');
+        $deadlocks = new class implements SeatChooser {
+            public int $calls = 0;
+
+            public function choose(array $taken, int $capacity): ?int
+            {
+                if (++$this->calls <= 7) {
+                    $deadlock = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock');
+                    $deadlock->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock; try restarting transaction'];
+
+                    throw $deadlock;
+                }
+
+                return FirstFreeSeat::among($taken, $capacity);
+            }
+        };
+        $pause = new RecordingPause();
+
+        $result = (new PdoBookingRepository($this->database, $deadlocks, new ConflictRetry($pause)))
+            ->place($this->customer('a@example.com')->id, $slot, 5, null, $this->clock->now(), CreatedBy::Customer);
+
+        self::assertSame(BookingStatus::Booked, $result->status);
+        self::assertSame(1, $result->booking()->seat());
+        self::assertSame(8, $deadlocks->calls, 'Sette stalli, poi il posto.');
+        self::assertCount(7, $pause->waits, 'Prima di ogni nuovo tentativo, una breve attesa (registrata: nessuna attesa vera).');
+        self::assertSame([1], $this->bookings->occupancy($slot->date, $slot->date)->seatsOf($slot->date, $slot->time));
     }
 
     public function testTheDatabaseItselfKeepsOneBookingPerSeatAndOneActivePerDay(): void

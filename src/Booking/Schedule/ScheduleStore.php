@@ -40,9 +40,13 @@ interface ScheduleStore extends ScheduleSource
 
     /**
      * La prima istruzione di una transazione che cambia l'orario: da qui alla fine le altre modifiche dell'orario
-     * aspettano, e le letture che seguono vedono l'orario lasciato da quella passata prima. Dimentica ciò che ha letto.
+     * aspettano, e così le prenotazioni (che controllano la fascia sotto lo stesso blocco, in modo condiviso); le letture
+     * che seguono vedono l'orario lasciato da quella passata prima, e ogni prenotazione arrivata prima. Dimentica ciò che
+     * ha letto.
+     *
+     * @param DateTimeImmutable $at adesso: quando nasce la riga del blocco, la prima volta
      */
-    public function lock(): void;
+    public function lock(DateTimeImmutable $at): void;
 
     /**
      * Esegue $work in una transazione: le scritture qui sotto e le disdette delle prenotazioni (lo stesso database)
@@ -81,7 +85,4 @@ interface ScheduleStore extends ScheduleSource
 
     /** Le regole del pannello, tutte insieme: da qui in poi valgono queste al posto di quelle del file. */
     public function saveRules(RulesChange $rules, ?int $by, DateTimeImmutable $at): void;
-
-    /** Dimentica ciò che ha letto: la prossima lettura torna al database. Le scritture lo fanno da sole. */
-    public function forget(): void;
 }

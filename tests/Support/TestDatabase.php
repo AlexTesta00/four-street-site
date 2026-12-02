@@ -36,9 +36,7 @@ final class TestDatabase
 
         (new Migrator($database, self::migrations(), $clock ?? FrozenClock::at('2026-11-25 08:00:00')))->migrate();
         if ($database->driver() === Driver::MySql) {
-            foreach (self::TABLES as $table) {
-                $database->execute('DELETE FROM ' . $table);
-            }
+            self::empty($database);
         }
 
         return $database;
@@ -48,6 +46,26 @@ final class TestDatabase
     public static function isExternal(): bool
     {
         return self::variable(self::DSN_VARIABLE) !== null;
+    }
+
+    /**
+     * Le coordinate del database vero delle variabili d'ambiente (per i processi separati delle gare), oppure null.
+     *
+     * @return array{dsn: string, username: string|null, password: string|null}|null
+     */
+    public static function external(): ?array
+    {
+        $dsn = self::variable(self::DSN_VARIABLE);
+
+        return $dsn === null ? null : ['dsn' => $dsn, 'username' => self::variable(self::USERNAME_VARIABLE), 'password' => self::variable(self::PASSWORD_VARIABLE)];
+    }
+
+    /** Svuota le tabelle, prima quelle che dipendono dalle altre: per un database che resta fra un test e l'altro. */
+    public static function empty(Database $database): void
+    {
+        foreach (self::TABLES as $table) {
+            $database->execute('DELETE FROM ' . $table);
+        }
     }
 
     public static function migrations(): string

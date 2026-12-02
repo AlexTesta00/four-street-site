@@ -147,8 +147,8 @@ final class PdoScheduleTest extends TestCase
         // Il blocco dell'orario (la prima istruzione di una modifica) dimentica anche lui.
         $schedule->day(self::day('2026-12-09'));
         $this->database->execute("INSERT INTO schedule_days (slot_date, closed, note, updated_by, updated_at) VALUES ('2026-12-09', 1, NULL, NULL, '2026-11-25 07:00:00')");
-        $schedule->transaction(static function () use ($schedule): void {
-            $schedule->lock();
+        $schedule->transaction(function () use ($schedule): void {
+            $schedule->lock($this->clock->now());
         });
         self::assertTrue($schedule->day(self::day('2026-12-09'))->isClosed());
     }

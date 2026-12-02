@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace FourStreet\Tests\Support;
 
+use Closure;
 use DateTimeImmutable;
 use FourStreet\Account\FullName;
 use FourStreet\Booking\Booking;
@@ -28,14 +29,14 @@ abstract class ForwardingBookings implements BookingRepository
         protected readonly BookingRepository $inner,
     ) {}
 
-    public function place(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy): BookingResult
+    public function place(int $userId, ScheduledSlot $slot, int $capacity, ?int $maxUpcoming, DateTimeImmutable $now, CreatedBy $createdBy, ?Closure $recheck = null): BookingResult
     {
-        return $this->inner->place($userId, $slot, $capacity, $maxUpcoming, $now, $createdBy);
+        return $this->inner->place($userId, $slot, $capacity, $maxUpcoming, $now, $createdBy, $recheck);
     }
 
-    public function placeGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now): BookingResult
+    public function placeGuest(FullName $guest, ScheduledSlot $slot, int $capacity, int $staffId, DateTimeImmutable $now, ?Closure $recheck = null): BookingResult
     {
-        return $this->inner->placeGuest($guest, $slot, $capacity, $staffId, $now);
+        return $this->inner->placeGuest($guest, $slot, $capacity, $staffId, $now, $recheck);
     }
 
     public function find(int $id): ?Booking
