@@ -35,6 +35,12 @@
       "description": "Azioni dei workflow GitHub in una sola PR",
       "matchManagers": ["github-actions"],
       "groupName": "GitHub Actions"
+    },
+    {
+      "description": "Motori di database della CI: MariaDB 10.11 è quello della produzione e le altre versioni si scelgono a mano (README, I motori di database), mai aggiornati da soli",
+      "matchManagers": ["github-actions"],
+      "matchDepNames": ["mariadb", "mysql"],
+      "enabled": false
     }
   ]
 }

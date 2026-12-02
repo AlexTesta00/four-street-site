@@ -5,8 +5,8 @@
 //    e alcuni testi delle pagine principali, l'area clienti, le prenotazioni e il pannello del titolare
 //    che rispondono 503 ("non ancora attiva", "Prenotazioni presto"), poi la forma del pacchetto
 //    (vendor senza dev, _app/ protetta, niente config/local.php né var/).
-// 2. Con una configurazione locale temporanea fuori da build/ (SQLite e posta in file .eml in una
-//    cartella temporanea), indicata con FOURSTREET_LOCAL_CONFIG: migrazioni con la console del
+// 2. Con una configurazione locale temporanea fuori da build/ (un database SQLite e la posta in file .eml in
+//    una cartella temporanea), indicata con FOURSTREET_LOCAL_CONFIG: migrazioni con la console del
 //    pacchetto, registrazione, link letto dall'email (da un altro browser chiede la password),
 //    conferma, pagina dell'account, password dimenticata con l'email mandata dopo la risposta.
 //    Poi, se booking.online è true in config/site.php del pacchetto, la prenotazione di una fascia:
@@ -23,6 +23,14 @@
 //
 // Uso: npm run assemble && npm run smoke
 // Variabili: PHP_BIN (predefinito "php"), SMOKE_PORT (predefinito 8089).
+//
+// Il secondo giro usa di solito un file SQLite temporaneo. Con SMOKE_DATABASE_DSN (più SMOKE_DATABASE_USERNAME e
+// SMOKE_DATABASE_PASSWORD) usa invece quel database, per esempio un MariaDB come quello di Hostinger (un DSN sqlite:
+// vuole un percorso assoluto). Deve essere vuoto: la prova lo riempie e lo lascia così. La CI lo fa nel job
+// "Pacchetto su MariaDB":
+//
+//   SMOKE_DATABASE_DSN="mysql:host=127.0.0.1;port=3306;dbname=fourstreet_smoke" \
+//   SMOKE_DATABASE_USERNAME=fourstreet SMOKE_DATABASE_PASSWORD=… npm run smoke
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -494,7 +502,7 @@ async function findAddLink(browser, start = '/gestione/') {
  * stesso inseriti dal pannello (conferma con l'evento solo al cliente), le due disdette (l'email solo al
  * cliente, quella della palestra), admin:list, e admin:revoke che chiude le sessioni.
  */
-async function checkAdminJourney(browser, localConfig, mailDir, databaseFile) {
+async function checkAdminJourney(browser, localConfig, mailDir, database) {
   const before = await browser.get('/gestione/');
   await before.text();
   check(before.status === 404, `un cliente non vede il pannello: GET /gestione/ ${before.status}`);
@@ -605,7 +613,7 @@ async function checkAdminJourney(browser, localConfig, mailDir, databaseFile) {
     `la disdetta del cliente manda l'email della palestra (${customerPage} ${customerCancelled.status})`,
   );
 
-  await checkScheduleJourney(browser, mailDir, databaseFile);
+  await checkScheduleJourney(browser, mailDir, database);
 
   const list = runConsole(localConfig, ['admin:list']);
   check(
@@ -633,7 +641,7 @@ async function checkAdminJourney(browser, localConfig, mailDir, databaseFile) {
  * nel database (come con il server di posta fermo), rimandata da lì una volta sola; infine la riapertura. Alla fine il
  * giorno è com'era.
  */
-async function checkScheduleJourney(browser, mailDir, databaseFile) {
+async function checkScheduleJourney(browser, mailDir, database) {
   for (const [path, marker] of [
     ['/gestione/calendario/', 'fs-month'],
     ['/gestione/orari/', 'Settimana tipo.</h1>'],
@@ -726,7 +734,7 @@ async function checkScheduleJourney(browser, mailDir, databaseFile) {
     'il giorno chiuso non ha fasce da prenotare',
   );
 
-  await checkCancellationsPage(browser, mailDir, databaseFile, fingerprint);
+  await checkCancellationsPage(browser, mailDir, database, fingerprint);
 
   const reopened = await browser.post('/gestione/chiusure/', {
     csrf: browser.cookies.get('csrf') ?? '',
@@ -748,7 +756,7 @@ async function checkScheduleJourney(browser, mailDir, databaseFile) {
  * mostra, "Invia le email rimaste" la manda (con il motivo, il giorno è ancora chiuso) e un secondo invio del modulo
  * non la rimanda.
  */
-async function checkCancellationsPage(browser, mailDir, databaseFile, bookingIds) {
+async function checkCancellationsPage(browser, mailDir, database, bookingIds) {
   const page = await (await browser.get('/gestione/disdette/')).text();
   check(
     page.includes('Prova Smoke') &&
@@ -757,7 +765,7 @@ async function checkCancellationsPage(browser, mailDir, databaseFile, bookingIds
     "la pagina Disdette ha la disdetta del cliente, con l'email arrivata",
   );
 
-  const marked = markGymEmailFailed(databaseFile, bookingIds.split(',')[0]);
+  const marked = markGymEmailFailed(database, bookingIds.split(',')[0]);
   const failedPage = await (await browser.get('/gestione/disdette/')).text();
   check(
     marked.status === 0 &&
@@ -795,18 +803,74 @@ async function checkCancellationsPage(browser, mailDir, databaseFile, bookingIds
   );
 }
 
-/** Segna non partita l'email della palestra di una prenotazione, nel database SQLite della prova. */
-function markGymEmailFailed(databaseFile, bookingId) {
-  return spawnSync(
-    php,
-    [
-      '-r',
-      '$s = (new PDO("sqlite:" . $argv[1]))->prepare("UPDATE bookings SET gym_email = \'failed\' WHERE id = ?");' +
-        ' $s->execute([(int) $argv[2]]); echo $s->rowCount();',
-      databaseFile,
-      bookingId,
-    ],
-    { encoding: 'utf8' },
+/**
+ * Il database del secondo giro: quello di SMOKE_DATABASE_DSN se c'è (vuoto, la prova lo riempie), altrimenti un
+ * file SQLite nella cartella temporanea della prova.
+ */
+function smokeDatabase(temporary) {
+  const dsn = process.env.SMOKE_DATABASE_DSN?.trim();
+  if (!dsn) {
+    return {
+      dsn: `sqlite:${posix(join(temporary, '4street.sqlite'))}`,
+      username: '',
+      password: '',
+      external: false,
+    };
+  }
+  return {
+    dsn,
+    username: process.env.SMOKE_DATABASE_USERNAME ?? '',
+    password: process.env.SMOKE_DATABASE_PASSWORD ?? '',
+    external: true,
+  };
+}
+
+/** La sezione database di config/local.php: utente e password solo se ci sono. */
+function phpDatabase({ dsn, username, password }) {
+  const entries = [`'dsn' => ${phpString(dsn)}`];
+  if (username) entries.push(`'username' => ${phpString(username)}`);
+  if (password) entries.push(`'password' => ${phpString(password)}`);
+  return `[${entries.join(', ')}]`;
+}
+
+/**
+ * Un po' di PHP con $pdo già aperto sul database della prova. DSN, utente e password passano nell'ambiente,
+ * mai negli argomenti (che chiunque sulla macchina vede); gli argomenti in più arrivano in $argv[1], $argv[2]…
+ * Se il database non si apre, su stderr c'è solo il messaggio di PDO, senza la traccia con i parametri.
+ */
+function runPdo(database, code, args = []) {
+  const open =
+    "try { $pdo = new PDO(getenv('SMOKE_PDO_DSN'), getenv('SMOKE_PDO_USERNAME') ?: null," +
+    " getenv('SMOKE_PDO_PASSWORD') ?: null); }" +
+    ' catch (PDOException $e) { fwrite(STDERR, $e->getMessage() . PHP_EOL); exit(1); }';
+  return spawnSync(php, ['-r', `${open} ${code}`, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      SMOKE_PDO_DSN: database.dsn,
+      SMOKE_PDO_USERNAME: database.username,
+      SMOKE_PDO_PASSWORD: database.password,
+    },
+  });
+}
+
+/** Quante tabelle ha il database della prova: con SMOKE_DATABASE_DSN deve partire vuoto. */
+function countTables(database) {
+  return runPdo(
+    database,
+    'echo $pdo->query($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === "sqlite"' +
+      ' ? "SELECT COUNT(*) FROM sqlite_master WHERE type = \'table\'"' +
+      ' : "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()")->fetchColumn();',
+  );
+}
+
+/** Segna non partita l'email della palestra di una prenotazione, nel database della prova (SQLite o MySQL). */
+function markGymEmailFailed(database, bookingId) {
+  return runPdo(
+    database,
+    '$s = $pdo->prepare("UPDATE bookings SET gym_email = \'failed\' WHERE id = ?");' +
+      ' $s->execute([(int) $argv[1]]); echo $s->rowCount();',
+    [bookingId],
   );
 }
 
@@ -833,27 +897,52 @@ function posix(path) {
 async function checkAccountJourney(temporary) {
   const mailDir = join(temporary, 'mail');
   const localConfig = join(temporary, 'local.php');
-  const databaseFile = join(temporary, '4street.sqlite');
+  const database = smokeDatabase(temporary);
   writeFileSync(
     localConfig,
     [
       '<?php',
       '',
-      '// Configurazione locale temporanea dello smoke test: SQLite e posta in file, fuori da build/.',
+      '// Configurazione locale temporanea dello smoke test: database della prova e posta in file, fuori da build/.',
       'return [',
       `    'base_url' => ${phpString(base)},`,
       `    'secret' => ${phpString(randomBytes(32).toString('hex'))},`,
-      `    'database' => ['dsn' => ${phpString(`sqlite:${posix(databaseFile)}`)}],`,
+      `    'database' => ${phpDatabase(database)},`,
       `    'mail' => ['transport' => 'file', 'directory' => ${phpString(posix(mailDir))}, 'from' => 'prove@fourstreet.studio'],`,
       '];',
       '',
     ].join('\n'),
   );
 
+  if (database.external) {
+    const driver = database.dsn.slice(0, database.dsn.indexOf(':'));
+    console.log(`     secondo giro sul database di SMOKE_DATABASE_DSN (${driver})`);
+    const tables = countTables(database);
+    const count = tables.status === 0 ? Number(tables.stdout.trim()) : NaN;
+    check(
+      count === 0,
+      `il database di SMOKE_DATABASE_DSN si apre ed è vuoto (${tables.status === 0 ? `tabelle: ${count}` : 'non si apre'})`,
+    );
+    if (count !== 0) {
+      console.error(
+        tables.status === 0
+          ? '     La prova vuole un database vuoto, che riempie e lascia così: usane uno nuovo.'
+          : `     ${(tables.stderr || tables.stdout).trim()}`,
+      );
+      return;
+    }
+  }
+
+  // Tutte le migrazioni della repo, dalla console del pacchetto: se una mancasse nel pacchetto, il conto non torna.
+  const migrations = readdirSync(join(root, 'database/migrations')).filter((name) =>
+    name.endsWith('.php'),
+  ).length;
+  const applied =
+    migrations === 1 ? '1 migrazione applicata.' : `${migrations} migrazioni applicate.`;
   const migrate = runConsole(localConfig, ['migrate']);
   check(
-    migrate.status === 0 && migrate.stdout.includes('Database aggiornato: 7 migrazioni applicate.'),
-    `bin/console migrate applica le migrazioni (uscita ${migrate.status})`,
+    migrate.status === 0 && migrate.stdout.includes(`Database aggiornato: ${applied}`),
+    `bin/console migrate applica le ${migrations} migrazioni della repo (uscita ${migrate.status})`,
   );
   if (migrate.status !== 0) console.error(migrate.stdout, migrate.stderr);
   const again = runConsole(localConfig, ['migrate']);
@@ -958,7 +1047,7 @@ async function checkAccountJourney(temporary) {
     // La prenotazione di una fascia, con il browser che ha fatto l'accesso.
     await checkBookingJourney(browser, mailDir);
     // Il pannello del titolare, con lo stesso browser dopo admin:grant.
-    await checkAdminJourney(browser, localConfig, mailDir, databaseFile);
+    await checkAdminJourney(browser, localConfig, mailDir, database);
   } finally {
     await stopServer(server);
   }

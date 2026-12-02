@@ -1,0 +1,44 @@
+# PHP e Composer per i job che eseguono il codice PHP della repo (PHP, Database, Stress, Mutation testing):
+# setup-php con le estensioni del sito, la cache di Composer e composer install con le dipendenze di sviluppo.
+# Una sola definizione per tutti: stesse estensioni, stessa cache, stesse azioni fissate al commit.
+# Si usa dopo il checkout: uses: ./.github/actions/php
+
+name: PHP e Composer
+description: PHP con le estensioni del sito, la cache di Composer e composer install.
+
+inputs:
+  php-version:
+    description: La versione di PHP (in produzione su Hostinger la 8.3).
+    default: "8.3"
+  coverage:
+    description: Il driver della copertura per setup-php (none, pcov o xdebug); Infection vuole pcov.
+    default: none
+
+runs:
+  using: composite
+  steps:
+    - name: PHP ${{ inputs.php-version }}
+      uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+      with:
+        php-version: ${{ inputs.php-version }}
+        # pdo_sqlite per i test (SQLite), pdo_mysql perché la produzione usa MySQL/MariaDB.
+        extensions: mbstring, pdo_sqlite, pdo_mysql
+        ini-file: development
+        coverage: ${{ inputs.coverage }}
+        tools: composer:v2
+
+    - name: Cartella della cache di Composer
+      id: composer-cache
+      shell: bash
+      run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache di Composer
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ steps.composer-cache.outputs.dir }}
+        key: composer-${{ runner.os }}-php${{ inputs.php-version }}-${{ hashFiles('composer.lock') }}
+        restore-keys: composer-${{ runner.os }}-php${{ inputs.php-version }}-
+
+    - name: Dipendenze
+      shell: bash
+      run: composer install --no-interaction --no-progress --prefer-dist

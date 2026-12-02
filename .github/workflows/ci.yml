@@ -1,15 +1,24 @@
 name: CI/CD
 
-# Controlli di qualità a ogni push su develop e main e a ogni pull request.
+# Controlli di qualità a ogni push su develop e main, a ogni pull request e ogni notte.
 # Solo un push su main (o un avvio manuale su main) pubblica il sito su Hostinger,
 # e solo dopo che tutti i controlli sono passati, con lo stesso pacchetto già provato.
 # Nello stesso caso semantic-release crea il tag e la GitHub Release.
-# Da develop e dalle pull request non parte mai un deploy.
+# Da develop, dalle pull request e dal giro notturno non parte mai né un deploy né una release.
+# "Tutti i controlli" passa solo se ogni controllo è passato: è il job da rendere obbligatorio su main.
 
 on:
   push:
     branches: [develop, main]
   pull_request:
+  # Il giro notturno rilancia ogni controllo anche senza commit nuovi: un test che dipende dalla data (l'inaugurazione,
+  # il cambio d'anno, l'ora legale), una dipendenza che si rompe o un avviso di sicurezza nuovo si vedono il giorno
+  # stesso. GitHub avvia i workflow pianificati solo dal ramo predefinito (main) e con il suo ci.yml: il primo orario
+  # prova main, il secondo develop (vedi CHECKOUT_REF). Ore UTC: a Roma le 3:17 e le 3:47 d'inverno, un'ora dopo
+  # d'estate. Il secondo orario compare anche in run-name e in CHECKOUT_REF: se lo cambi, cambialo in tutti e tre.
+  schedule:
+    - cron: "17 2 * * *"
+    - cron: "47 2 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -17,19 +26,29 @@ on:
         type: boolean
         default: false
 
+# Nell'elenco delle esecuzioni il giro notturno dice quale ramo ha provato; per il resto il nome di sempre.
+run-name: ${{ github.event_name == 'schedule' && (github.event.schedule == '47 2 * * *' && 'Giro notturno su develop' || 'Giro notturno su main') || '' }}
+
 # Su develop e nelle pull request un push nuovo annulla l'esecuzione precedente.
 # Su main un'esecuzione partita non si interrompe mai: potrebbe essere a metà del deploy.
+# Il giro notturno ha un gruppo suo per ogni orario: non mette mai in coda né annulla un push su main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && format('notturno {0}', github.event.schedule) || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && github.ref != 'refs/heads/main' }}
 
 # Nessun permesso di base: ogni job chiede solo quello che gli serve.
 permissions: {}
+
+env:
+  # Il commit da provare. Vuoto: quello dell'evento (push, pull request, avvio manuale, giro notturno su main).
+  # Il secondo orario del giro notturno prova la punta di develop, anche se GitHub lo avvia da main.
+  CHECKOUT_REF: ${{ github.event_name == 'schedule' && github.event.schedule == '47 2 * * *' && 'develop' || '' }}
 
 jobs:
   php:
     name: PHP ${{ matrix.php }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -41,34 +60,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
-      - name: PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+      # setup-php, cache di Composer e composer install: .github/actions/php, uguale per tutti i job PHP.
+      - name: PHP ${{ matrix.php }} e dipendenze
+        uses: ./.github/actions/php
         with:
           php-version: ${{ matrix.php }}
-          # pdo_sqlite per i test (SQLite in memoria), pdo_mysql perché la produzione usa MySQL/MariaDB.
-          extensions: mbstring, pdo_sqlite, pdo_mysql
-          ini-file: development
-          coverage: none
-          tools: composer:v2
 
       - name: composer.json valido
         run: composer validate --strict
-
-      - name: Cartella della cache di Composer
-        id: composer-cache
-        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache di Composer
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ steps.composer-cache.outputs.dir }}
-          key: composer-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles('composer.lock') }}
-          restore-keys: composer-${{ runner.os }}-php${{ matrix.php }}-
-
-      - name: Dipendenze
-        run: composer install --no-interaction --no-progress --prefer-dist
 
       - name: Stile (PHP-CS-Fixer)
         run: composer lint
@@ -79,28 +81,48 @@ jobs:
       - name: Test (PHPUnit)
         run: composer test
 
-  # Le migrazioni e i test del gruppo "database" (repository PDO, schema, limiti dei tentativi) su un
-  # MariaDB vero, come quello di Hostinger: lo stesso SQL deve funzionare su SQLite e su MySQL/MariaDB.
+  # Le migrazioni e i test del gruppo "database" (repository PDO, schema, limiti dei tentativi) su database veri:
+  # lo stesso SQL deve funzionare su SQLite e su MySQL/MariaDB. Un job per motore, ognuno con il suo servizio.
   database:
-    name: Database MariaDB
+    name: Database ${{ matrix.name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Il motore di Hostinger, cioè della produzione: il riferimento, da non togliere mai.
+          - name: MariaDB 10.11
+            image: mariadb:10.11
+            health: healthcheck.sh --connect --innodb_initialized
+          # L'LTS più recente di MariaDB (a dicembre 2026 la 12.3, il tag "lts" di Docker Hub): mostra in anticipo
+          # cosa cambierà quando Hostinger aggiornerà. Fissata a mano, perché un'LTS nuova non fermi un deploy
+          # senza preavviso: quando ne esce una, aggiornala qui e nel job Stress.
+          - name: MariaDB 12.3
+            image: mariadb:12.3
+            health: healthcheck.sh --connect --innodb_initialized
+          # MySQL 8.4 LTS: il README promette che lo stesso codice gira anche su MySQL 8 (un altro hosting, un domani).
+          - name: MySQL 8.4
+            image: mysql:8.4
+            health: mysqladmin ping -h 127.0.0.1 --silent
     services:
-      mariadb:
-        image: mariadb:10.11
+      database:
+        image: ${{ matrix.image }}
+        # Le variabili MYSQL_* valgono sia per l'immagine di MySQL sia per quella di MariaDB.
         env:
-          MARIADB_DATABASE: fourstreet_test
-          MARIADB_USER: fourstreet
-          MARIADB_PASSWORD: fourstreet
-          MARIADB_ROOT_PASSWORD: fourstreet-root
+          MYSQL_DATABASE: fourstreet_test
+          MYSQL_USER: fourstreet
+          MYSQL_PASSWORD: fourstreet
+          MYSQL_ROOT_PASSWORD: fourstreet-root
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-cmd="${{ matrix.health }}"
           --health-interval=5s
           --health-timeout=5s
-          --health-retries=20
+          --health-retries=30
     env:
       # Il database dei test (tests/Support/TestDatabase.php): le credenziali del servizio qui sopra.
       FOURSTREET_TEST_DATABASE_DSN: mysql:host=127.0.0.1;port=3306;dbname=fourstreet_test
@@ -110,34 +132,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
-      - name: PHP 8.3, come in produzione
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
-        with:
-          php-version: "8.3"
-          extensions: mbstring, pdo_sqlite, pdo_mysql
-          ini-file: development
-          coverage: none
-          tools: composer:v2
-
-      - name: Cartella della cache di Composer
-        id: composer-cache
-        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache di Composer
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ steps.composer-cache.outputs.dir }}
-          key: composer-${{ runner.os }}-php8.3-${{ hashFiles('composer.lock') }}
-          restore-keys: composer-${{ runner.os }}-php8.3-
-
-      - name: Dipendenze
-        run: composer install --no-interaction --no-progress --prefer-dist
+      - name: PHP 8.3, come in produzione, e dipendenze
+        uses: ./.github/actions/php
 
       # Una configurazione locale fuori dalla repo, solo per questo job: la console la trova con
       # FOURSTREET_LOCAL_CONFIG. La chiave segreta nasce a ogni esecuzione e non esce dal runner.
-      - name: Configurazione locale verso MariaDB
+      - name: Configurazione locale verso ${{ matrix.name }}
         run: |
           cat > "$RUNNER_TEMP/local.php" <<'PHP'
           <?php
@@ -163,15 +166,106 @@ jobs:
       - name: Test del database (PHPUnit, gruppo database)
         run: vendor/bin/phpunit --group database
 
+  # I test pesanti delle prenotazioni (composer test:stress): invarianti con molti semi e corse fra più processi PHP.
+  # Su SQLite, il database dello sviluppo e dei test, e sugli stessi motori del job Database, prima di tutti quello
+  # della produzione: chi prende l'ultimo posto lo decide il database, e ogni motore blocca a modo suo.
+  stress:
+    name: Stress ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Con l'immagine vuota GitHub non avvia il servizio; senza DSN i test usano SQLite.
+          - name: SQLite
+            image: ""
+            health: ""
+          # Gli stessi motori del job Database: lì il perché di ognuno.
+          - name: MariaDB 10.11
+            image: mariadb:10.11
+            health: healthcheck.sh --connect --innodb_initialized
+          - name: MariaDB 12.3
+            image: mariadb:12.3
+            health: healthcheck.sh --connect --innodb_initialized
+          - name: MySQL 8.4
+            image: mysql:8.4
+            health: mysqladmin ping -h 127.0.0.1 --silent
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_DATABASE: fourstreet_test
+          MYSQL_USER: fourstreet
+          MYSQL_PASSWORD: fourstreet
+          MYSQL_ROOT_PASSWORD: fourstreet-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="${{ matrix.health }}"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      # Composer ferma uno script dopo 300 secondi: qui il limite lo dà timeout-minutes.
+      COMPOSER_PROCESS_TIMEOUT: 0
+      # Vuote per SQLite: tests/Support/TestDatabase.php tratta una variabile vuota come assente.
+      FOURSTREET_TEST_DATABASE_DSN: ${{ matrix.image != '' && 'mysql:host=127.0.0.1;port=3306;dbname=fourstreet_test' || '' }}
+      FOURSTREET_TEST_DATABASE_USERNAME: ${{ matrix.image != '' && 'fourstreet' || '' }}
+      FOURSTREET_TEST_DATABASE_PASSWORD: ${{ matrix.image != '' && 'fourstreet' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: PHP 8.3, come in produzione, e dipendenze
+        uses: ./.github/actions/php
+
+      - name: Invarianti e corse (composer test:stress)
+        run: composer test:stress
+
+  # Mutation testing delle prenotazioni (composer test:mutation): Infection cambia il codice di src/Booking un pezzo
+  # alla volta e controlla che almeno un test se ne accorga. Le soglie stanno nel file di configurazione di Infection.
+  mutation:
+    name: Mutation testing
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # Composer ferma uno script dopo 300 secondi: qui il limite lo dà timeout-minutes.
+      COMPOSER_PROCESS_TIMEOUT: 0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      # Infection misura quali test passano da ogni riga con la copertura: pcov è il driver più veloce.
+      - name: PHP 8.3 con pcov e dipendenze
+        uses: ./.github/actions/php
+        with:
+          coverage: pcov
+
+      - name: Infection su src/Booking (composer test:mutation)
+        run: composer test:mutation
+
   frontend:
     name: Front-end
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Node
@@ -198,12 +292,14 @@ jobs:
   commits:
     name: Messaggi di commit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Checkout con tutta la storia
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.CHECKOUT_REF }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -240,7 +336,7 @@ jobs:
               fi
               ;;
             *)
-              # Avvio manuale: si controlla l'ultimo commit.
+              # Avvio manuale e giro notturno: si controlla l'ultimo commit.
               npx commitlint --last --verbose
               exit 0
               ;;
@@ -251,15 +347,107 @@ jobs:
           fi
           npx commitlint --from "$from" --to "$to" --verbose
 
-  bundle:
-    name: Pacchetto di deploy
+  # Avvisi di sicurezza sulle dipendenze, a ogni esecuzione e ogni notte: un avviso nuovo arriva senza nessun commit.
+  # - Composer, pacchetti del sito (require): vanno sul server e trattano i dati dei clienti, quindi ogni avviso ferma
+  #   tutto, anche basso. Un pacchetto abbandonato si segnala soltanto.
+  # - Composer, strumenti di sviluppo (require-dev), e npm, che ha solo strumenti di sviluppo (sul server va il CSS e
+  #   il JavaScript che costruiscono): ferma un avviso alto o critico, perché girano nella CI, anche nel job Release
+  #   che scrive tag e release, e costruiscono ciò che va online. Gli avvisi bassi e medi restano nel log: spesso non
+  #   hanno una correzione che non rompa lo strumento (a dicembre 2026, 22 medie nel pacchetto npm di semantic-release).
+  audit:
+    name: Audit delle dipendenze
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Composer
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: "8.3"
+          coverage: none
+          tools: composer:v2
+
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+
+      # --locked legge composer.lock: non serve installare nulla.
+      - name: Composer, pacchetti del sito (ogni avviso)
+        run: composer audit --locked --no-dev --abandoned=report
+
+      - name: Composer, strumenti di sviluppo (avvisi alti e critici)
+        if: ${{ !cancelled() }}
+        run: composer audit --locked --abandoned=report --ignore-severity=low --ignore-severity=medium
+
+      # npm audit legge package-lock.json: non serve installare nulla. Lo script tollera solo gli avvisi che stanno
+      # dentro l'npm incluso in semantic-release, che qui non parte mai (vedi scripts/audit-npm.mjs).
+      - name: npm (avvisi alti e critici)
+        if: ${{ !cancelled() }}
+        run: node scripts/audit-npm.mjs
+
+  # Controllo statico del workflow: sintassi, espressioni, needs, permessi, gli input dell'azione composita e gli
+  # script dei run: con shellcheck. L'immagine Docker ufficiale di actionlint (con shellcheck e pyflakes), fissata
+  # al digest.
+  workflows:
+    name: Workflow (actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: actionlint
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+      # Ogni job di controllo deve stare nei needs del cancello, del deploy e della release: un job dimenticato lì
+      # potrebbe fallire senza fermare nulla. yq c'è già sul runner.
+      - name: Il cancello, il deploy e la release aspettano ogni job
+        if: ${{ !cancelled() }}
+        run: |
+          workflow=.github/workflows/ci.yml
+          controls=$(yq '.jobs | keys | .[] | select(. != "checks" and . != "deploy" and . != "release")' "$workflow" | sort)
+          failed=0
+          for job in checks deploy release; do
+            needs=$(yq ".jobs.$job.needs[] | select(. != \"checks\")" "$workflow" | sort)
+            if [ "$needs" != "$controls" ]; then
+              echo "::error file=$workflow::I needs di $job devono elencare ogni job di controllo: $(printf '%s' "$controls" | tr '\n' ' ')"
+              failed=1
+            fi
+          done
+          for job in deploy release; do
+            if ! yq -e ".jobs.$job.needs[] | select(. == \"checks\")" "$workflow" > /dev/null; then
+              echo "::error file=$workflow::$job deve aspettare anche checks (Tutti i controlli)."
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  bundle:
+    name: Pacchetto di deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: PHP 8.3, come in produzione
@@ -286,9 +474,10 @@ jobs:
         run: npm run assemble
 
       # Server PHP integrato su build/ con build/index.php come router: pagine, asset, 404, area clienti
-      # non configurata (503); poi, con una configurazione locale temporanea fuori da build/, migrazioni,
-      # registrazione, email e conferma. build/ deve restare identica.
-      - name: Prova del pacchetto
+      # non configurata (503); poi, con una configurazione locale temporanea fuori da build/ e un database SQLite,
+      # migrazioni, registrazione, email, prenotazione e pannello del titolare. build/ deve restare identica.
+      # Lo stesso giro su MariaDB lo fa il job "Pacchetto su MariaDB", con l'artefatto qui sotto.
+      - name: Prova del pacchetto (SQLite)
         run: npm run smoke
 
       - name: Artefatto build/
@@ -300,12 +489,127 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+          # "Re-run all jobs" ricarica lo stesso nome: senza, il secondo caricamento fallirebbe.
+          overwrite: true
+
+  # Il pacchetto che andrà online, scaricato dall'artefatto come fa il deploy (prova anche che dentro c'è tutto, per
+  # esempio i .htaccess), contro MariaDB 10.11, il motore della produzione: migrazioni dalla console del pacchetto,
+  # registrazione, prenotazione, disdetta e pannello del titolare, come la prova su SQLite del job precedente.
+  bundle-mariadb:
+    name: Pacchetto su MariaDB
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MYSQL_DATABASE: fourstreet_smoke
+          MYSQL_USER: fourstreet
+          MYSQL_PASSWORD: fourstreet
+          MYSQL_ROOT_PASSWORD: fourstreet-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - name: Checkout, per lo script della prova
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: PHP 8.3, come in produzione
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: "8.3"
+          extensions: mbstring, pdo_sqlite, pdo_mysql
+          ini-file: production
+          coverage: none
+
+      # Solo Node: lo script della prova non ha dipendenze npm.
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Pacchetto provato dal job "Pacchetto di deploy"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: site-build
+          path: build/
+
+      # Il database del servizio è vuoto: la prova lo vuole così (scripts/smoke-test.mjs, SMOKE_DATABASE_DSN).
+      - name: Prova del pacchetto su MariaDB 10.11
+        env:
+          SMOKE_DATABASE_DSN: mysql:host=127.0.0.1;port=3306;dbname=fourstreet_smoke
+          SMOKE_DATABASE_USERNAME: fourstreet
+          SMOKE_DATABASE_PASSWORD: fourstreet
+        run: npm run smoke
+
+  # Il cancello unico: passa solo se ogni controllo qui sopra è passato. Un job fallito, annullato o saltato (anche
+  # per un if sbagliato) lo fa fallire. È il controllo da rendere obbligatorio su main (README, Protezione di main).
+  # Gira sempre (always()): un job saltato conta come riuscito per la protezione del ramo, quindi non deve mai essere
+  # saltato lui; guarda l'esito di ogni job e decide. Un job nuovo va qui, nel deploy e nella release: se manca,
+  # lo dice il job "Workflow (actionlint)".
+  checks:
+    name: Tutti i controlli
+    if: always()
+    needs:
+      - php
+      - database
+      - stress
+      - mutation
+      - frontend
+      - commits
+      - audit
+      - workflows
+      - bundle
+      - bundle-mariadb
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Esito di ogni controllo
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if printf '%s\n' "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null; then
+            echo "Tutti i controlli sono passati."
+          else
+            printf '%s\n' "$RESULTS" |
+              jq -r 'to_entries[] | select(.value.result != "success") | "::error::Il job \(.key) non è passato (\(.value.result))."'
+            exit 1
+          fi
 
   deploy:
     name: Deploy su Hostinger
-    needs: [php, database, frontend, commits, bundle]
+    # Dopo il cancello e, in modo esplicito, dopo ogni controllo: il deploy non dipende solo dallo script di
+    # "Tutti i controlli". Ogni job deve essere riuscito.
+    needs:
+      - checks
+      - php
+      - database
+      - stress
+      - mutation
+      - frontend
+      - commits
+      - audit
+      - workflows
+      - bundle
+      - bundle-mariadb
+    # Solo un push su main o un avvio manuale su main: mai da develop, da una pull request o dal giro notturno.
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    # Il primo caricamento completo (circa 800 file) chiede qualche minuto; un deploy fermato a metà lascerebbe online
+    # metà sito vecchio e metà nuovo, quindi il limite è largo.
+    timeout-minutes: 60
     permissions: {}
     environment:
       name: production
@@ -365,11 +669,73 @@ jobs:
             fi
           done
 
+      # Le pagine qui sopra reggono anche senza database (README, La landing e il database); queste due no, e dicono
+      # se l'area clienti è configurata e se il database risponde con tutte le tabelle:
+      # - /account/accedi/ risponde 503 "Arriva presto." se sul server manca _app/config/local.php;
+      # - /prenota/ legge dal database regole, orario e posti: 500 se il database non risponde o mancano migrazioni;
+      #   503 "Prenotazioni presto." se il titolare le ha spente dal pannello, una sua scelta: solo un avviso.
+      # Solo richieste GET, che non scrivono nulla. Una migrazione che aggiunge soltanto una colonna letta dalle pagine
+      # riservate (come la 0007) da qui non si vede: dopo un deploy che porta migrazioni nuove, migrate va lanciato.
+      - name: Area clienti e prenotazioni rispondono
+        env:
+          SITE_URL: https://fourstreet.studio
+        run: |
+          page="$RUNNER_TEMP/pagina.html"
+          # GET in sola lettura: il codice di risposta, il corpo in $page. curl ripete gli errori di rete e i 5xx,
+          # perché subito dopo il caricamento PHP può servire ancora per qualche secondo i file di prima.
+          get_page() {
+            rm -f "$page"
+            curl --silent --show-error --output "$page" --write-out '%{http_code}' \
+              --retry 3 --retry-delay 10 --retry-all-errors --max-time 30 "$SITE_URL$1" || true
+          }
+          failed=0
+
+          account=$(get_page /account/accedi/)
+          echo "$SITE_URL/account/accedi/ risponde $account"
+          if [ "$account" = "503" ] && grep -qF "Arriva presto." "$page"; then
+            echo "::error::L'area clienti non è attiva: sul server manca _app/config/local.php. Copia public_html/_app/config/local.example.php in public_html/_app/config/local.php e compila secret, database e mail (README, Prima di andare online); poi, da public_html, php _app/bin/console migrate e rilancia questo job."
+            failed=1
+          elif [ "$account" != "200" ]; then
+            echo "::error::$SITE_URL/account/accedi/ risponde $account invece di 200. Se tutto il sito risponde 500, guarda il log degli errori di PHP in hPanel: un _app/config/local.php sbagliato lo dice lì, con la chiave da correggere."
+            failed=1
+          fi
+
+          booking=$(get_page /prenota/)
+          echo "$SITE_URL/prenota/ risponde $booking"
+          if [ "$booking" = "500" ]; then
+            echo "::error::/prenota/ risponde 500: il database non risponde oppure mancano migrazioni. Da public_html sul server (SSH, oppure un cron di una volta sola in hPanel): php _app/bin/console migrate:status, poi php _app/bin/console migrate. Se le migrazioni ci sono tutte, controlla database in _app/config/local.php e il database MySQL in hPanel. Poi rilancia questo job."
+            failed=1
+          elif [ "$booking" = "503" ] && grep -qF "Prenotazioni presto." "$page"; then
+            # Con l'area clienti non configurata l'errore c'è già; altrimenti è il titolare che le ha spente.
+            if [ "$account" = "200" ]; then
+              echo "::warning::/prenota/ risponde Prenotazioni presto: le prenotazioni sono spente dal pannello (Impostazioni) oppure booking.online è false in config/site.php."
+            fi
+          elif [ "$booking" != "200" ]; then
+            echo "::error::$SITE_URL/prenota/ risponde $booking invece di 200."
+            failed=1
+          fi
+
+          exit "$failed"
+
   release:
     name: Release
-    needs: [php, database, frontend, commits, bundle]
+    # Come il deploy: dopo il cancello e dopo ogni controllo.
+    needs:
+      - checks
+      - php
+      - database
+      - stress
+      - mutation
+      - frontend
+      - commits
+      - audit
+      - workflows
+      - bundle
+      - bundle-mariadb
+    # Solo un push su main: mai da un avvio manuale, da develop, da una pull request o dal giro notturno.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       # Tag e GitHub Release.
       contents: write
