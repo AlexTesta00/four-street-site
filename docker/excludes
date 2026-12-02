@@ -1,0 +1,26 @@
+# Quello che non passa fra la cartella della repo e la cartella di lavoro del container (docker/entrypoint.sh,
+# docker/kit format): credenziali e configurazione del server, dati locali, dipendenze e file generati.
+# Sintassi di rsync --exclude-from: la barra iniziale vuol dire "dalla radice della repo".
+# In più resta fuori quello che elenca .git/info/exclude, il file dove ognuno segna i suoi file privati.
+/.git/
+/.tools/
+/.env
+/.env.*
+/config/local.php
+/var/
+/vendor/
+/node_modules/
+/build/
+/coverage/
+/.husky/_/
+/.phpunit.cache/
+/.phpunit.result.cache
+/.php-cs-fixer.cache
+/.phpstan.cache/
+/.eslintcache
+/public/assets/css/app.css
+/public/assets/js/app.js
+/public/assets/js/app.js.map
+desktop.ini
+Thumbs.db
+.DS_Store

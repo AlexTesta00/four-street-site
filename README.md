@@ -30,6 +30,7 @@ src/                 classi PHP, namespace FourStreet\
 templates/           viste PHP: layouts/, partials/ (partials/landing/: le sezioni della home), pages/, emails/
 tests/               test PHPUnit
 scripts/             script Node: build del JavaScript, pacchetto di deploy, prova del pacchetto
+docker/              le prove in container, come nella CI: docker/kit (non va sul server)
 var/                 solo in sviluppo, ignorata da git: database SQLite e posta in file .eml
 .github/workflows/   CI/CD
 ```
@@ -675,28 +676,41 @@ composer test:stress     # su SQLite
 composer test:mutation   # Infection su src/Booking: serve un driver di copertura (pcov, o Xdebug con XDEBUG_MODE=coverage)
 ```
 
-I due script tolgono da soli il limite di 300 secondi di Composer. Le gare aprono una ventina di processi PHP insieme: se l'antivirus del PC limita i processi di un comando (`proc_open(): CreateProcess failed`), i test vanno lanciati in un container. Su Windows `php -m` deve elencare `pcov` (o `xdebug`): l'estensione va in `extension_dir` e in `.tools/php.ini`, come le altre.
+I due script tolgono da soli il limite di 300 secondi di Composer. Le gare aprono una ventina di processi PHP insieme: se l'antivirus del PC limita i processi di un comando (`proc_open(): CreateProcess failed`), i test vanno lanciati in un container (qui sotto). Su Windows `php -m` deve elencare `pcov` (o `xdebug`): l'estensione va in `extension_dir` e in `.tools/php.ini`, come le altre.
 
-Gli stessi test su MariaDB, come nella CI, con Docker:
+### Le prove in container
 
-```sh
-docker run -d --rm --name fourstreet-db -p 3306:3306 -e MYSQL_DATABASE=fourstreet_test \
-  -e MYSQL_USER=fourstreet -e MYSQL_PASSWORD=fourstreet -e MYSQL_ROOT_PASSWORD=fourstreet-root mariadb:10.11
-FOURSTREET_TEST_DATABASE_DSN="mysql:host=127.0.0.1;port=3306;dbname=fourstreet_test" \
-FOURSTREET_TEST_DATABASE_USERNAME=fourstreet FOURSTREET_TEST_DATABASE_PASSWORD=fourstreet composer test:stress
-```
-
-Lo smoke test sul pacchetto vuole invece un database vuoto, che riempie e lascia così: un contenitore suo, che con `--rm` sparisce quando lo fermi.
+`docker/kit` lancia gli stessi controlli della CI in container Docker, senza PHP, Node o un database sul proprio computer: serve solo Docker (su Windows Docker Desktop, e lo script da Git Bash). È il modo più vicino alla CI di provare una modifica, e l'unico affidabile quando un antivirus limita i processi.
 
 ```sh
-docker run -d --rm --name fourstreet-smoke -p 3307:3306 -e MYSQL_DATABASE=fourstreet_smoke \
-  -e MYSQL_USER=fourstreet -e MYSQL_PASSWORD=fourstreet -e MYSQL_ROOT_PASSWORD=fourstreet-root mariadb:10.11
-SMOKE_DATABASE_DSN="mysql:host=127.0.0.1;port=3307;dbname=fourstreet_smoke" \
-SMOKE_DATABASE_USERNAME=fourstreet SMOKE_DATABASE_PASSWORD=fourstreet npm run smoke
-docker stop fourstreet-smoke
+docker/kit run -- composer check                              # stile, PHPStan e test, PHP 8.3 e SQLite
+docker/kit run --php 8.4 -- composer check
+docker/kit run --db mariadb1011 -- composer test:database     # i test del database su MariaDB 10.11
+docker/kit run --db mysql84 -- composer test:stress           # i test pesanti su MySQL 8.4
+docker/kit run --coverage -- composer test:mutation           # Infection, con pcov
+docker/kit run --node --smoke-db mariadb1011 -- bash -c 'npm run check && npm run assemble && npm run smoke'
+docker/kit format                                             # PHP-CS-Fixer e Prettier sui file della repo
+docker/kit clean all                                          # toglie tutto quello che il kit ha creato
 ```
 
-Dopo `docker run` il database impiega qualche secondo a partire: `docker logs` dice "ready for connections".
+`docker/kit` senza argomenti elenca comandi e opzioni. I motori sono `mariadb1011`, `mariadb123` e `mysql84`, gli stessi della CI; senza `--db` i test usano SQLite.
+
+| File                   | Cosa fa                                                                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `docker/kit`           | Lo script da lanciare: costruisce le immagini, avvia i database, lancia i comandi.             |
+| `docker/Dockerfile`    | L'immagine: PHP 8.3 o 8.4 con le estensioni del sito, Composer, il Node di `.nvmrc` e pcov.    |
+| `docker/entrypoint.sh` | Dentro il container: copia la repo nella cartella di lavoro e tiene aggiornate le dipendenze.  |
+| `docker/excludes`      | Quello che non entra nel container: credenziali, configurazione del server, dati e dipendenze. |
+
+Come funziona:
+
+- La repo è montata in sola lettura e copiata in un volume Docker, la cartella di lavoro: `vendor`, `node_modules`, `build`, `var` e i report nascono lì, e nella cartella della repo non cambia nulla. Solo `docker/kit format` scrive nella repo, e solo i file che i due strumenti hanno sistemato.
+- Nel container non entrano `.env`, `config/local.php`, `var/` né quello che elenca `.git/info/exclude`.
+- La prima volta `docker/kit` costruisce le immagini (qualche minuto); dopo una modifica a `docker/` vanno rifatte con `docker/kit build`. Le dipendenze si reinstallano da sole quando cambiano `composer.lock` o `package-lock.json`.
+- Nessuna porta viene pubblicata sul computer: container e database si parlano su una rete Docker. I database usano credenziali di prova e spariscono quando si fermano.
+- `--smoke-db` ricrea ogni volta un database vuoto per lo smoke test, che lo riempie e lo lascia così.
+- `KIT_SLOT=nome` dà una cartella di lavoro e dei database separati: serve per lanciare due giri insieme. `KIT_JOB=nome` lascia il container in esecuzione staccato (`docker wait`, `docker logs`), per i giri lunghi.
+- Un report scritto nel container si legge con `--no-sync`, che non ricopia la repo: `docker/kit run --no-sync -- cat coverage/infection.log`.
 
 ### Protezione di `main`
 

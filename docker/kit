@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Le prove di 4Street in container Docker: gli stessi controlli della CI senza lanciare PHP, Node o un database
+# sul proprio computer. Serve solo Docker (su Windows: Docker Desktop, e questo script da Git Bash).
+#
+#   docker/kit build                        costruisce le immagini (PHP 8.3 e 8.4): da rifare se cambia docker/
+#   docker/kit run [opzioni] -- <comando>   copia la repo nella cartella di lavoro del container e lancia il comando
+#   docker/kit format                       PHP-CS-Fixer e Prettier: l'unico comando che modifica i file della repo
+#   docker/kit db-up <motore>               avvia un database e aspetta che sia pronto
+#   docker/kit db-sql <motore> "<SQL>"      SQL come root su quel database
+#   docker/kit db-down [<motore>]           ferma il database (senza motore: tutti quelli dello slot)
+#   docker/kit clean [all]                  toglie container e volumi dello slot (all: tutto quello che il kit ha creato)
+#
+# Opzioni di run:
+#   --php 8.3|8.4         la versione di PHP (8.3, quella della produzione)
+#   --db <motore>         i test usano quel database invece di SQLite (FOURSTREET_TEST_DATABASE_*)
+#   --smoke-db <motore>   lo smoke test usa un database fourstreet_smoke appena ricreato (SMOKE_DATABASE_*)
+#   --node                installa anche i pacchetti npm (npm ci)
+#   --coverage            accende pcov (serve a composer test:mutation)
+#   --env NOME=valore     una variabile d'ambiente in più (ripetibile)
+#   --cpus N              limita i processori del container
+#   --no-sync             non ricopia la repo: il comando vede i file del giro precedente (per leggere un report)
+#
+# Motori: mariadb1011, mariadb123, mysql84, gli stessi della CI.
+#
+# Variabili:
+#   KIT_SLOT=nome   cartella di lavoro e database separati, per due giri insieme (predefinito: main)
+#   KIT_JOB=nome    il container parte staccato e resta (fourstreet-job-<nome>): docker wait, docker logs, docker rm
+#   KIT_REPO=path   un'altra copia della repo da provare (predefinito: quella di questo script)
+#
+# Esempi:
+#   docker/kit run -- composer check
+#   docker/kit run --db mariadb1011 -- composer test:database
+#   docker/kit run --coverage -- composer test:mutation
+#   docker/kit run --node --smoke-db mariadb1011 -- bash -c 'npm run check && npm run assemble && npm run smoke'
+#
+# Nessuna porta viene pubblicata sul computer: container e database si parlano sulla rete Docker "fourstreet-net".
+
+set -euo pipefail
+# Git Bash su Windows riscrive gli argomenti che sembrano percorsi (/work, /src): qui devono arrivare a Docker così.
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+
+# pwd -W: su Git Bash il percorso nella forma di Windows (C:/…), quella che Docker Desktop vuole per i volumi.
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })"
+repo="${KIT_REPO:-$(cd "$here/.." && { pwd -W 2>/dev/null || pwd; })}"
+slot="${KIT_SLOT:-main}"
+net="fourstreet-net"
+
+# Le istruzioni sono il commento qui sopra, fino alla prima riga vuota.
+usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; }
+
+die() {
+  echo "kit: $1" >&2
+  exit 2
+}
+
+php_version() {
+  case "$1" in
+    8.3 | 8.4) echo "$1" ;;
+    *) die "versione di PHP sconosciuta: $1 (8.3, 8.4)" ;;
+  esac
+}
+
+image_of() {
+  case "$1" in
+    mariadb1011) echo "mariadb:10.11" ;;
+    mariadb123) echo "mariadb:12.3" ;;
+    mysql84) echo "mysql:8.4" ;;
+    *) die "motore sconosciuto: ${1:-(nessuno)} (mariadb1011, mariadb123, mysql84)" ;;
+  esac
+}
+
+health_of() {
+  case "$1" in
+    mysql84) echo "mysqladmin ping -h 127.0.0.1 --silent" ;;
+    *) echo "healthcheck.sh --connect --innodb_initialized" ;;
+  esac
+}
+
+client_of() {
+  case "$1" in
+    mysql84) echo "mysql" ;;
+    *) echo "mariadb" ;;
+  esac
+}
+
+db_name() { echo "fourstreet-db-${slot}-$1"; }
+
+ensure_net() { docker network inspect "$net" > /dev/null 2>&1 || docker network create "$net" > /dev/null; }
+
+build_image() {
+  local node
+  node="$(tr -d 'v \r\n' < "$repo/.nvmrc")"
+  docker build --build-arg "PHP_VERSION=$1" --build-arg "NODE_VERSION=$node" -t "fourstreet-test:php$1" "$here"
+}
+
+ensure_image() { docker image inspect "fourstreet-test:php$1" > /dev/null 2>&1 || build_image "$1"; }
+
+db_up() {
+  local engine="$1" name image
+  image="$(image_of "$engine")"
+  name="$(db_name "$engine")"
+  ensure_net
+  if [ -z "$(docker ps -q -f "name=^${name}$")" ]; then
+    docker rm -f "$name" > /dev/null 2>&1 || true
+    # Le stesse credenziali di prova dei servizi della CI: valgono solo per questo database, che sparisce con --rm.
+    docker run -d --rm --name "$name" --network "$net" \
+      -e MYSQL_DATABASE=fourstreet_test -e MYSQL_USER=fourstreet -e MYSQL_PASSWORD=fourstreet \
+      -e MYSQL_ROOT_PASSWORD=fourstreet-root \
+      --health-cmd="$(health_of "$engine")" --health-interval=3s --health-timeout=5s --health-retries=60 \
+      "$image" > /dev/null
+  fi
+  for _ in $(seq 1 120); do
+    case "$(docker inspect -f '{{.State.Health.Status}}' "$name" 2> /dev/null || echo gone)" in
+      healthy)
+        echo "kit: $name pronto ($image)" >&2
+        return 0
+        ;;
+      gone)
+        echo "kit: $name si è fermato" >&2
+        return 1
+        ;;
+    esac
+    sleep 2
+  done
+  echo "kit: $name non è diventato pronto" >&2
+  docker logs --tail 30 "$name" >&2 || true
+  return 1
+}
+
+db_sql() {
+  local engine="$1" sql="$2"
+  docker exec -i "$(db_name "$engine")" "$(client_of "$engine")" -uroot -pfourstreet-root -e "$sql"
+}
+
+# Container e volumi il cui nome comincia come l'espressione regolare data.
+remove_containers() {
+  docker ps -a --format '{{.Names}}' | { grep -E "^$1" || true; } | xargs -r docker rm -f > /dev/null
+}
+remove_volumes() {
+  docker volume ls --format '{{.Name}}' | { grep -E "^$1" || true; } | xargs -r docker volume rm > /dev/null
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  build)
+    for version in 8.3 8.4; do
+      build_image "$version"
+    done
+    ;;
+  db-up)
+    db_up "${1:-}"
+    ;;
+  db-sql)
+    [ $# -eq 2 ] || die "servono il motore e l'SQL: docker/kit db-sql <motore> \"<SQL>\""
+    image_of "$1" > /dev/null
+    db_sql "$1" "$2"
+    ;;
+  db-down)
+    if [ $# -gt 0 ]; then
+      image_of "$1" > /dev/null
+      docker rm -f "$(db_name "$1")" > /dev/null 2>&1 || true
+    else
+      remove_containers "fourstreet-db-${slot}-"
+    fi
+    ;;
+  clean)
+    if [ "${1:-}" = all ]; then
+      remove_containers "fourstreet-(db|run|job)-"
+      remove_volumes "fourstreet-(work-|cache$)"
+      docker network rm "$net" > /dev/null 2>&1 || true
+    else
+      remove_containers "fourstreet-(db|run)-${slot}-"
+      remove_volumes "fourstreet-work-${slot}-"
+    fi
+    ;;
+  format)
+    # La repo montata in scrittura: alla fine tornano indietro solo i file che i due strumenti hanno sistemato.
+    ensure_image 8.3
+    exec docker run --rm --init --name "fourstreet-run-${slot}-$$-$RANDOM" \
+      -v "${repo}:/src" \
+      -v "fourstreet-work-${slot}-php8.3:/work" \
+      -v "fourstreet-cache:/cache" \
+      -e KIT_NODE=1 -e KIT_WRITE_BACK=1 \
+      "fourstreet-test:php8.3" bash -c 'composer format && npm run format -- --log-level warn'
+    ;;
+  run)
+    php="8.3"
+    args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --php)
+          php="$(php_version "${2:-}")"
+          shift 2
+          ;;
+        --db)
+          db_up "${2:-}"
+          args+=(
+            -e "FOURSTREET_TEST_DATABASE_DSN=mysql:host=$(db_name "$2");port=3306;dbname=fourstreet_test"
+            -e FOURSTREET_TEST_DATABASE_USERNAME=fourstreet -e FOURSTREET_TEST_DATABASE_PASSWORD=fourstreet
+          )
+          shift 2
+          ;;
+        --smoke-db)
+          db_up "${2:-}"
+          db_sql "$2" "DROP DATABASE IF EXISTS fourstreet_smoke; CREATE DATABASE fourstreet_smoke; GRANT ALL PRIVILEGES ON fourstreet_smoke.* TO 'fourstreet'@'%';"
+          args+=(
+            -e "SMOKE_DATABASE_DSN=mysql:host=$(db_name "$2");port=3306;dbname=fourstreet_smoke"
+            -e SMOKE_DATABASE_USERNAME=fourstreet -e SMOKE_DATABASE_PASSWORD=fourstreet
+          )
+          shift 2
+          ;;
+        --node)
+          args+=(-e KIT_NODE=1)
+          shift
+          ;;
+        --coverage)
+          args+=(-e KIT_COVERAGE=1)
+          shift
+          ;;
+        --no-sync)
+          args+=(-e KIT_SYNC=0)
+          shift
+          ;;
+        --env)
+          args+=(-e "${2:?--env vuole NOME=valore}")
+          shift 2
+          ;;
+        --cpus)
+          args+=(--cpus "${2:?--cpus vuole un numero}")
+          shift 2
+          ;;
+        --)
+          shift
+          break
+          ;;
+        *) die "opzione sconosciuta: $1 (il comando va dopo --)" ;;
+      esac
+    done
+    [ $# -gt 0 ] || die "manca il comando: docker/kit run [opzioni] -- <comando>"
+    ensure_net
+    ensure_image "$php"
+
+    if [ -n "${KIT_JOB:-}" ]; then
+      name="fourstreet-job-${KIT_JOB}"
+      docker rm -f "$name" > /dev/null 2>&1 || true
+      mode=(-d)
+    else
+      name="fourstreet-run-${slot}-$$-$RANDOM"
+      mode=(--rm)
+    fi
+    exec docker run "${mode[@]}" --init --name "$name" --network "$net" \
+      -v "${repo}:/src:ro" \
+      -v "fourstreet-work-${slot}-php${php}:/work" \
+      -v "fourstreet-cache:/cache" \
+      ${args[@]+"${args[@]}"} "fourstreet-test:php${php}" "$@"
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
