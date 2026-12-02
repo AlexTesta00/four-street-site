@@ -213,6 +213,41 @@ final class GymCancellationsTest extends TestCase
         self::assertCount(5, $this->mailer->sent);
     }
 
+    public function testAtTheTwelfthSecondExactlyNoSendBegins(): void
+    {
+        $people = [];
+        foreach (['07:00', '09:30', '12:30'] as $index => $time) {
+            $people[] = $this->cancelled($this->user('cliente' . $index . '@example.test'), '2026-12-09', $time);
+        }
+        // Ogni invio dura 6 secondi: si comincia a 0 e a 6 secondi; a 12 in punto il tempo è finito, e la terza resta.
+        $outcome = $this->cancellations(new SlowMailer($this->mailer, $this->clock, 6))->resend($this->staff);
+
+        self::assertSame(2, $outcome->sent);
+        self::assertSame(GymEmailStop::TimeUp, $outcome->stopped);
+        self::assertSame(['sent', 'sent', 'pending'], array_map($this->gymEmail(...), $people));
+        self::assertCount(2, $this->mailer->sent);
+    }
+
+    public function testTwoFailuresInARowStopTheRoundEvenAfterAnEmailLeft(): void
+    {
+        // La prima parte, poi il server di posta rifiuta due indirizzi di fila: il giro si ferma lì, come se la prima
+        // non ci fosse stata, e l'ultima resta da mandare.
+        $first = $this->cancelled($this->user('anna@example.test'), '2026-12-09', '07:00');
+        $refused = [
+            $this->cancelled($this->user('rifiutata1@example.test'), '2026-12-09', '09:30'),
+            $this->cancelled($this->user('rifiutata2@example.test'), '2026-12-09', '12:30'),
+        ];
+        $last = $this->cancelled($this->user('luca@example.test'), '2026-12-09', '17:30');
+        $this->mailer->unreachable = ['rifiutata1@example.test', 'rifiutata2@example.test'];
+
+        $outcome = $this->cancellations()->resend($this->staff);
+
+        self::assertSame(1, $outcome->sent);
+        self::assertSame(GymEmailStop::MailDown, $outcome->stopped);
+        self::assertSame(['sent', 'failed', 'failed', 'pending'], array_map($this->gymEmail(...), [$first, ...$refused, $last]));
+        self::assertSame([], $this->mailer->sentTo('luca@example.test'), 'L\'ultima non si prova.');
+    }
+
     public function testAfterTwoFailuresInARowTheRestStayAsTheyWere(): void
     {
         $people = [];

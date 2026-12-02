@@ -22,9 +22,12 @@ use FourStreet\Booking\CancellationResult;
 use FourStreet\Booking\CancellationStatus;
 use FourStreet\Booking\CancelledBy;
 use FourStreet\Booking\CreatedBy;
+use FourStreet\Booking\DayOption;
+use FourStreet\Booking\DayState;
 use FourStreet\Booking\EmailDelivery;
 use FourStreet\Booking\LocalDate;
 use FourStreet\Booking\PdoBookingRepository;
+use FourStreet\Booking\SlotBoard;
 use FourStreet\Booking\SlotBooking;
 use FourStreet\Booking\SlotTime;
 use FourStreet\Config\SiteConfig;
@@ -57,9 +60,11 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(BookingCancellation::class)]
 #[CoversClass(BookingAgenda::class)]
 #[CoversClass(BookingNotifier::class)]
+#[CoversClass(BookingEmails::class)]
 #[CoversClass(BookingThrottle::class)]
 #[CoversClass(BookingResult::class)]
 #[CoversClass(CancellationResult::class)]
+#[CoversClass(SlotBoard::class)]
 final class BookingServicesTest extends TestCase
 {
     private MovableClock $clock;
@@ -303,6 +308,14 @@ final class BookingServicesTest extends TestCase
         $annas = $this->place($anna, '2026-12-08', '18:30');
         $agenda = new BookingAgenda(BookingCalendar::forSite($this->site), $this->bookings, $this->clock);
 
+        // Dall'inizio esatto la fascia è in corso.
+        $this->clock->moveTo('2026-12-07 06:59:59');
+        $before = $agenda->upcoming($mario);
+        self::assertFalse(($before[0] ?? self::fail())->inProgress);
+        $this->clock->moveTo('2026-12-07 07:00:00');
+        $started = $agenda->upcoming($mario);
+        self::assertTrue(($started[0] ?? self::fail())->inProgress);
+
         $this->clock->moveTo('2026-12-07 07:59:59');
         $entries = $agenda->upcoming($mario);
         self::assertCount(2, $entries);
@@ -318,6 +331,76 @@ final class BookingServicesTest extends TestCase
 
         self::assertSame($tuesday, $agenda->find($mario, $tuesday)?->id);
         self::assertNull($agenda->find($mario, $annas), 'Quella di un altro non si legge.');
+    }
+
+    public function testTheBoardShowsTheRequestedDayOrTheFirstWithAFreeSlot(): void
+    {
+        $board = $this->slotBoard();
+        // Lunedì 7 dicembre alle 21:00: le fasce di oggi ci sono, ma sono tutte chiuse; la prima libera è domani.
+        $this->clock->moveTo('2026-12-07 21:00:00');
+
+        $first = $board->day(null, null);
+        self::assertSame('2026-12-08', $first->selected?->date->value);
+        self::assertFalse($first->requestedUnavailable);
+
+        $chosen = $board->day(self::day('2026-12-10'), null);
+        self::assertSame('2026-12-10', $chosen->selected?->date->value);
+        self::assertFalse($chosen->requestedUnavailable);
+
+        $beyond = $board->day(self::day('2026-12-31'), null);
+        self::assertSame('2026-12-08', $beyond->selected?->date->value, 'Oltre i giorni prenotabili: si mostra il primo libero.');
+        self::assertTrue($beyond->requestedUnavailable);
+    }
+
+    public function testWithoutAFreeSlotTheBoardShowsTheFirstDayWithSlots(): void
+    {
+        // Domenica 13 dicembre alle 20:00, e si prenota fino a un giorno prima: le fasce di domani sono già tutte chiuse.
+        $this->clock->moveTo('2026-12-13 20:00:00');
+
+        $board = $this->slotBoard(['days_ahead' => 1, 'booking_closes_minutes_before' => 1440])->day(null, null);
+
+        self::assertSame(['2026-12-13', '2026-12-14'], array_map(static fn(DayOption $day): string => $day->date->value, $board->days));
+        self::assertSame('2026-12-14', $board->selected?->date->value, 'Il lunedì con le sue fasce chiuse, non la domenica senza fasce.');
+        self::assertSame(DayState::Closed, ($board->selected ?? self::fail())->state());
+    }
+
+    public function testBeforeAnyBookableDayTheBoardIsEmpty(): void
+    {
+        // Mercoledì 25 novembre, e si prenota solo il giorno stesso: l'inaugurazione è ancora lontana.
+        $board = $this->slotBoard(['days_ahead' => 0]);
+
+        $empty = $board->day(null, $this->customer('mario@example.com'));
+        self::assertSame([], $empty->days);
+        self::assertNull($empty->selected);
+        self::assertFalse($empty->requestedUnavailable);
+        self::assertSame(0, $empty->upcoming);
+        self::assertTrue($board->day(self::day('2026-12-07'), null)->requestedUnavailable, 'Il giorno chiesto non si prenota ancora.');
+    }
+
+    public function testTheBoardKnowsTheVisitorsBookingsAndWhichAreStillAhead(): void
+    {
+        $mario = $this->customer('mario@example.com');
+        $monday = $this->place($mario, '2026-12-07', '07:00');
+        $tuesday = $this->place($mario, '2026-12-08', '18:30');
+        $wednesday = $this->place($mario, '2026-12-09', '07:00');
+        $this->place($this->customer('anna@example.com'), '2026-12-10', '07:00');
+
+        // Alle 07:00 in punto quella di lunedì è cominciata: non conta più fra le future e non si disdice più.
+        $this->clock->moveTo('2026-12-07 07:00:00');
+        $board = $this->slotBoard()->day(null, $mario);
+
+        self::assertSame(2, $board->upcoming);
+        $days = [];
+        foreach ($board->days as $option) {
+            $days[$option->date->value] = [$option->mine?->id, $option->mineCancellable];
+        }
+        self::assertSame([
+            '2026-12-07' => [$monday, false],
+            '2026-12-08' => [$tuesday, true],
+            '2026-12-09' => [$wednesday, true],
+            '2026-12-10' => [null, false],
+        ], array_slice($days, 0, 4, true), 'Quella di Anna non è sua.');
+        self::assertSame(0, $this->slotBoard()->day(null, null)->upcoming, 'Un ospite non ne ha.');
     }
 
     /**
@@ -338,6 +421,14 @@ final class BookingServicesTest extends TestCase
         $calendar = $this->calendar($rules);
 
         return new BookingCancellation($calendar, $this->bookings, $this->notifier($calendar), $this->limiter(), $this->clock);
+    }
+
+    /**
+     * @param array<string, mixed> $rules
+     */
+    private function slotBoard(array $rules = []): SlotBoard
+    {
+        return new SlotBoard($this->calendar($rules), $this->bookings, $this->clock);
     }
 
     /**

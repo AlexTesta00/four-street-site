@@ -337,6 +337,10 @@ final class StaffServicesTest extends TestCase
             array_map(static fn(DayChoice $choice): array => [$choice->date->value, $choice->hasSlots], $day->choices),
         );
 
+        // Alle 18:30 in punto le 17:30 sono appena finite e le 18:30 appena cominciate.
+        $this->clock->moveTo('2026-12-07 18:30:00');
+        self::assertSame([SlotPhase::Over, SlotPhase::InProgress, SlotPhase::Upcoming], array_map(static fn(RosterSlot $slot): SlotPhase => $slot->phase, array_slice($this->rosterOn($roster, null)->slots, 3)));
+
         // Lunedì alle 18:45: le 07:00 sono finite, le 18:30 in corso, le 20:00 ancora da venire.
         $this->clock->moveTo('2026-12-07 18:45:00');
         $evening = $this->rosterOn($roster, null);

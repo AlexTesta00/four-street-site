@@ -7,9 +7,12 @@
 // la suite pesante (gruppo "stress"): un --exclude-group dato qui sostituisce l'esclusione di phpunit.xml.dist, e
 // senza ripeterla ogni mutante rifarebbe centinaia di sequenze casuali.
 //
-// Le soglie stanno poco sotto la misura del 2 dicembre 2026 (PHP 8.3 con pcov, in un container): 2212 mutanti, 2013
-// uccisi dai test, 1 oltre il tempo massimo, 198 sopravvissuti, nessuno fuori dalla coverage; MSI e Covered MSI 91,05%.
-// Una regressione sotto il 90% fa fallire il controllo; quando i test ne uccidono di più, si alzano anche le soglie.
+// Le soglie stanno circa un punto sotto la misura del 2 dicembre 2026 (PHP 8.3 con pcov, in un container): 2220
+// mutanti, 2122 uccisi dai test, 1 oltre il tempo massimo, 97 sopravvissuti (equivalenti, irraggiungibili, invisibili
+// su SQLite, o nei blocchi per le gare fra richieste, che qui non girano); MSI e Covered MSI 95,63%. Infection muta solo
+// le righe che un test copre dichiarando la classe con CoversClass: il resto (una sessantina di mutanti, a contarli con
+// --with-uncovered) non entra nella misura. Una regressione sotto il 94% fa fallire il controllo; quando i test ne
+// uccidono di più, si alzano anche le soglie.
 {
   $schema: "vendor/infection/infection/resources/schema.json",
   source: {
@@ -30,6 +33,6 @@
   mutators: {
     "@default": true,
   },
-  minMsi: 90,
-  minCoveredMsi: 90,
+  minMsi: 94,
+  minCoveredMsi: 94,
 }

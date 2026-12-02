@@ -50,6 +50,7 @@ use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use UnexpectedValueException;
 
 /**
  * Le prenotazioni sul database dei test: SQLite in memoria, oppure MariaDB in CI (gruppo "database").
@@ -131,7 +132,9 @@ final class PdoBookingRepositoryTest extends TestCase
     public function testOneActiveBookingPerCustomerPerDay(): void
     {
         $customer = $this->customer('a@example.com');
-        $evening = $this->bookings->place($customer->id, $this->slot('2026-12-07', '18:30'), 5, null, $this->clock->now(), CreatedBy::Customer)->booking();
+        $placed = $this->bookings->place($customer->id, $this->slot('2026-12-07', '18:30'), 5, null, $this->clock->now(), CreatedBy::Customer);
+        self::assertFalse($placed->isRepeat(), 'Una prenotazione nuova non è un invio ripetuto.');
+        $evening = $placed->booking();
 
         $morning = $this->bookings->place($customer->id, $this->slot('2026-12-07', '07:00'), 5, null, $this->clock->now(), CreatedBy::Customer);
         self::assertSame(BookingStatus::AlreadyBooked, $morning->status);
@@ -250,17 +253,25 @@ final class PdoBookingRepositoryTest extends TestCase
     {
         $slot = $this->slot('2026-12-07', '18:30');
         $this->bookings->place($this->customer('a@example.com')->id, $slot, 5, null, $this->clock->now(), CreatedBy::Customer);
+        // Il posto 1 è preso e il database lo respinge ogni volta: un tentativo per posto, più due, poi l'errore.
         $alwaysOne = new class implements SeatChooser {
+            public int $calls = 0;
+
             public function choose(array $taken, int $capacity): int
             {
+                ++$this->calls;
+
                 return 1;
             }
         };
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('Nessun posto assegnato nella fascia 2026-12-07 18:30 dopo 7 tentativi.');
-
-        (new PdoBookingRepository($this->database, $alwaysOne))->place($this->customer('b@example.com')->id, $slot, 5, null, $this->clock->now(), CreatedBy::Customer);
+        try {
+            (new PdoBookingRepository($this->database, $alwaysOne))->place($this->customer('b@example.com')->id, $slot, 5, null, $this->clock->now(), CreatedBy::Customer);
+            self::fail('Doveva arrendersi.');
+        } catch (RuntimeException $error) {
+            self::assertSame('Nessun posto assegnato nella fascia 2026-12-07 18:30 dopo 7 tentativi.', $error->getMessage());
+        }
+        self::assertSame(7, $alwaysOne->calls);
     }
 
     public function testDeadlocksAreDoneAgainWithoutUsingUpTheAttemptsForTheSeats(): void
@@ -437,6 +448,28 @@ final class PdoBookingRepositoryTest extends TestCase
         self::assertSame('Ospite Disdetto', $entry?->name);
         self::assertFalse($entry->booking->isActive());
         self::assertNull($this->bookings->findEntry(PHP_INT_MAX));
+    }
+
+    public function testARowTheSiteNeverWritesIsAnErrorThatRepeatsNoPersonalData(): void
+    {
+        $anna = $this->customer('anna@example.test', 'Anna Bianchi');
+        $booking = $this->bookings->place($anna->id, $this->slot('2026-12-07', '18:30'), 5, null, $this->clock->now(), CreatedBy::Customer)->booking();
+
+        // Un'email rovinata a mano nel database: l'errore dice di quale prenotazione, mai l'email (nel log non finiscono
+        // dati personali).
+        $this->database->execute("UPDATE users SET email = 'anna-bianchi.example.test' WHERE id = :id", ['id' => $anna->id]);
+        try {
+            $this->bookings->findEntry($booking->id);
+            self::fail('Un\'email non valida doveva fermare la lettura.');
+        } catch (UnexpectedValueException $error) {
+            self::assertSame(sprintf('Email non valida nel database per la prenotazione %d.', $booking->id), $error->getMessage());
+        }
+
+        // Un orario che il sito non scrive mai.
+        $this->database->execute("UPDATE bookings SET slot_time = '25:00' WHERE id = :id", ['id' => $booking->id]);
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('Orario di fascia non valido nel database: "25:00".');
+        $this->bookings->find($booking->id);
     }
 
     public function testTheMonthAndTheScheduleChangesReadTheBookingsInOneQuery(): void

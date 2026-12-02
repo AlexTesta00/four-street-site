@@ -82,6 +82,7 @@ final class BookingJourneyTest extends TestCase
         self::assertStringContainsString('<span>1 di 5</span>', $summary->body);
         self::assertStringContainsString('<span class="fs-seat fs-seat--mine"></span>', $summary->body);
         self::assertStringContainsString('<form method="post" action="/prenota/conferma/" class="fs-actions" data-submit-once>', $summary->body);
+        self::assertStringContainsString('<input type="hidden" name="csrf" value="' . $browser->csrfToken() . '">', $summary->body);
         self::assertStringContainsString('<input type="hidden" name="giorno" value="2026-12-07">', $summary->body);
         self::assertStringContainsString('<input type="hidden" name="fascia" value="18:30">', $summary->body);
         self::assertSame(1, substr_count($summary->body, 'fs-btn--primary'));
@@ -120,6 +121,8 @@ final class BookingJourneyTest extends TestCase
         self::assertStringContainsString('<p class="fs-agenda__meta">Posto 1 di 5</p>', $account->body);
         self::assertStringContainsString('<a href="/account/prenotazioni/1/disdici/" class="fs-btn fs-btn--ghost fs-btn--sm fs-agenda__action" aria-label="Disdici la prenotazione di lunedì 7 dicembre alle 18:30">', $account->body);
         self::assertStringNotContainsString('Nessuna prenotazione.', $account->body);
+        self::assertStringContainsString('<a href="/prenota/" class="fs-btn fs-btn--primary fs-btn--block sm:w-auto sm:self-start">', $account->body);
+        self::assertStringContainsString('<span>Prenota un\'altra fascia</span>', $account->body);
 
         // Nella pagina delle fasce quel giorno è segnato, la fascia è "La tua" e le altre non si scelgono.
         $mine = $browser->get('/prenota/?giorno=2026-12-07');
@@ -135,6 +138,7 @@ final class BookingJourneyTest extends TestCase
         self::assertStringContainsString('Disdici la prenotazione?</h1>', $confirm->body);
         self::assertStringContainsString('<dd>Lunedì 7 dicembre 2026</dd>', $confirm->body);
         self::assertStringContainsString('<form method="post" action="/account/prenotazioni/1/disdici/" class="fs-actions" data-submit-once>', $confirm->body);
+        self::assertStringContainsString('<input type="hidden" name="csrf" value="' . $browser->csrfToken() . '">', $confirm->body);
         self::assertSame('1', $this->fixture->seats('2026-12-07', '18:30'));
 
         $cancelled = $browser->post('/account/prenotazioni/1/disdici/');
@@ -152,6 +156,7 @@ final class BookingJourneyTest extends TestCase
         self::assertStringContainsString('<p class="fs-alert__title">Prenotazione disdetta</p>', $after->body);
         self::assertStringContainsString('Lunedì 7 dicembre alle 18:30. Il posto è tornato libero.', $after->body);
         self::assertStringContainsString('Nessuna prenotazione.', $after->body);
+        self::assertStringContainsString('<span>Prenota una fascia</span>', $after->body);
 
         // La prenotazione resta come storico, con chi l'ha disdetta; la pagina della disdetta non c'è più.
         $row = $this->fixture->database->fetchOne('SELECT seat, active, cancelled_by FROM bookings WHERE id = 1');

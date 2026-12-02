@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace FourStreet\Tests\Feature\Booking;
 
 use FourStreet\Application;
+use FourStreet\Booking\BookingModule;
 use FourStreet\Booking\Landing\LivePreview;
 use FourStreet\Booking\Landing\LivePreviewSource;
 use FourStreet\Booking\SlotBoard;
@@ -23,6 +24,7 @@ use PHPUnit\Framework\TestCase;
  * senza JavaScript) e il link fisso all'area clienti. La pagina è uguale per tutti e non va in cache.
  */
 #[CoversClass(Application::class)]
+#[CoversClass(BookingModule::class)]
 #[CoversClass(HomeController::class)]
 #[CoversClass(LinksController::class)]
 #[CoversClass(LivePreviewSource::class)]

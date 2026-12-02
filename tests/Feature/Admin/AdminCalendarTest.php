@@ -278,20 +278,21 @@ final class AdminCalendarTest extends TestCase
     public function testTheBookingsOfTheWholeMonthAreReadOnce(): void
     {
         // Il mese senza database per l'orario (il file) e con un repository che conta: una lettura sola delle prenotazioni,
-        // già contate per fascia, e nessun'altra (mai una per giorno).
+        // già contate per fascia, e nessun'altra (mai una per giorno). Fuori dall'orario si contano tutte, anche in più
+        // fasce dello stesso giorno (le 12:00 e le 13:00 non ci sono).
         $bookings = $this->createMock(BookingRepository::class);
         $bookings->expects(self::once())
             ->method('slotCounts')
             ->with(self::date('2026-12-01'), self::date('2026-12-31'))
-            ->willReturn(new SlotCounts(['2026-12-07' => ['18:30' => 5, '12:00' => 1]]));
+            ->willReturn(new SlotCounts(['2026-12-07' => ['18:30' => 5, '12:00' => 1, '13:00' => 2]]));
         $bookings->expects(self::never())->method(self::logicalNot(self::identicalTo('slotCounts')));
         $months = new MonthOverview(BookingCalendar::forSite($this->fixture->site), $bookings, FrozenClock::at(AccountFixture::NOW));
 
         $sheet = $months->month(Month::tryFrom('2026-12'));
 
         self::assertNotNull($sheet);
-        self::assertSame(6, $sheet->booked());
-        self::assertSame(1, $sheet->outOfSchedule());
+        self::assertSame(8, $sheet->booked());
+        self::assertSame(3, $sheet->outOfSchedule());
         self::assertCount(31, $sheet->days);
     }
 

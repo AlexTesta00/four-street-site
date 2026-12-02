@@ -73,6 +73,7 @@ final class ScheduleValuesTest extends TestCase
         yield 'vanno bene' => [['07:00', '08:00', '23:00'], 60, null];
         yield 'si sovrappongono' => [['18:00', '18:30'], 60, 'Le fasce delle 18:00 e delle 18:30 si sovrappongono: ogni fascia dura 60 minuti.'];
         yield 'oltre la mezzanotte' => [['23:30'], 60, 'La fascia delle 23:30 finirebbe dopo la mezzanotte: ogni fascia dura 60 minuti.'];
+        yield 'cinque minuti oltre la mezzanotte' => [['23:05'], 60, 'La fascia delle 23:05 finirebbe dopo la mezzanotte: ogni fascia dura 60 minuti.'];
         yield 'fino alla mezzanotte esatta' => [['23:00'], 60, null];
         yield 'fasce corte' => [['18:00', '18:30'], 30, null];
         yield 'nessuna' => [[], 60, null];
@@ -165,11 +166,20 @@ final class ScheduleValuesTest extends TestCase
         $of = RulesChange::of($file);
         self::assertSame([true, 14, 0, 0, 6], [$of->online, $of->daysAhead, $of->bookingClosesMinutesBefore, $of->cancelClosesMinutesBefore, $of->maxUpcoming]);
 
+        // Gli estremi stessi vanno bene: oggi soltanto, fino all'inizio, una prenotazione; due mesi, una settimana prima.
+        $least = new RulesChange(true, 0, 0, 0, 1);
+        self::assertSame(['online' => '1', 'days_ahead' => '0', 'booking_closes_minutes_before' => '0', 'cancel_closes_minutes_before' => '0', 'max_upcoming' => '1'], $least->values());
+        $most = new RulesChange(true, 62, 10080, 10080, 62);
+        self::assertSame(['online' => '1', 'days_ahead' => '62', 'booking_closes_minutes_before' => '10080', 'cancel_closes_minutes_before' => '10080', 'max_upcoming' => '62'], $most->values());
+
         foreach ([
             'giorni oltre i due mesi' => static fn(): RulesChange => new RulesChange(true, 63, 0, 0, 1),
             'giorni negativi' => static fn(): RulesChange => new RulesChange(true, -1, 0, 0, 1),
             'prenotazione chiusa oltre una settimana prima' => static fn(): RulesChange => new RulesChange(true, 0, 10081, 0, 1),
+            'prenotazione chiusa un minuto dopo l\'inizio' => static fn(): RulesChange => new RulesChange(true, 0, -1, 0, 1),
             'disdetta con minuti negativi' => static fn(): RulesChange => new RulesChange(true, 0, 0, -5, 1),
+            'disdetta un minuto dopo l\'inizio' => static fn(): RulesChange => new RulesChange(true, 0, 0, -1, 1),
+            'disdetta oltre una settimana prima' => static fn(): RulesChange => new RulesChange(true, 0, 0, 10081, 1),
             'troppe prenotazioni future' => static fn(): RulesChange => new RulesChange(true, 0, 0, 0, 63),
         ] as $case => $make) {
             try {
@@ -321,6 +331,13 @@ final class ScheduleValuesTest extends TestCase
         $changed = new WeekSheetDay($date, new DayPlan($date, DayKind::Changed, self::times('07:00')), $open->times, [new DayTime(self::time('07:00'), 0, false, true)], 0, false, false, false);
         self::assertTrue($changed->canGoBackToWeek());
         self::assertTrue($changed->canClose());
+
+        // Al massimo 24 fasce: con 23 se ne aggiunge un'altra, con 24 no.
+        $hours = array_map(static fn(int $hour): DayTime => new DayTime(self::time(sprintf('%02d:00', $hour)), 0, false, true), range(0, 23));
+        $full = new WeekSheetDay($date, new DayPlan($date, DayKind::Changed, array_map(static fn(DayTime $time): SlotTime => $time->time, $hours)), $open->times, $hours, 0, false, false, false);
+        self::assertFalse($full->canAdd(), 'Già 24 fasce.');
+        $almost = new WeekSheetDay($date, new DayPlan($date, DayKind::Changed, array_map(static fn(DayTime $time): SlotTime => $time->time, array_slice($hours, 0, 23))), $open->times, array_slice($hours, 0, 23), 0, false, false, false);
+        self::assertTrue($almost->canAdd(), '23 fasce: ce ne sta un\'altra.');
 
         $past = new WeekSheetDay($date, $open, $open->times, $times, 0, false, true, false);
         self::assertFalse($past->isEditable());

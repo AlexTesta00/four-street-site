@@ -403,14 +403,17 @@ final class AdminScheduleTest extends TestCase
             "UPDATE bookings SET seat = NULL, active = NULL, cancelled_at = '2026-11-25 07:30:00', cancelled_by = 'admin' WHERE id = :id",
             ['id' => $guest->id],
         );
+        $activeGuest = $this->fixture->bookGuest($admin, 'Paola Rossi', '2026-12-10', '07:00');
 
-        // Numeri manomessi: una prenotazione attiva, una disdetta dal cliente, numeri scritti male, un conto che non è un numero.
-        $page = $this->browser->get(self::PAGE . '?giorno-settimana=1&avviso=orario-tolto&disdette=abc&da-avvisare=' . $active->id . ',x,0,-3,99999999999999999999,' . $byCustomer->id);
+        // Numeri manomessi: prenotazioni attive (anche di un ospite senza account), una disdetta dal cliente, numeri
+        // scritti male, un conto che non è un numero.
+        $page = $this->browser->get(self::PAGE . '?giorno-settimana=1&avviso=orario-tolto&disdette=abc&da-avvisare=' . $active->id . ',x,0,-3,99999999999999999999,' . $byCustomer->id . ',' . $activeGuest->id);
         self::assertSame(200, $page->status);
         $monday = self::card($page->body, 1);
         self::assertStringContainsString('<p class="fs-alert__title">Orario tolto</p>', $monday);
         self::assertStringNotContainsString('Anna Bianchi', $page->body);
         self::assertStringNotContainsString('Luca Verdi', $page->body);
+        self::assertStringNotContainsString('Paola Rossi', $page->body);
         self::assertStringNotContainsString('disdett', $monday, 'Nessun conto, né un elenco.');
 
         // Una prenotazione davvero disdetta dalla palestra si vede, una volta sola; il conto non è mai più piccolo dell'elenco.

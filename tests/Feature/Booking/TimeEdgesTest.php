@@ -12,6 +12,7 @@ use FourStreet\Booking\BookingCancellation;
 use FourStreet\Booking\BookingEmails;
 use FourStreet\Booking\LocalDate;
 use FourStreet\Booking\SlotBooking;
+use FourStreet\Booking\Staff\ScheduleBoard;
 use FourStreet\Booking\Staff\StaffBooking;
 use FourStreet\Booking\Staff\StaffCancellation;
 use FourStreet\Http\Response;
@@ -39,6 +40,7 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(StaffBooking::class)]
 #[CoversClass(StaffCancellation::class)]
 #[CoversClass(BookingEmails::class)]
+#[CoversClass(ScheduleBoard::class)]
 final class TimeEdgesTest extends TestCase
 {
     private const string CUSTOMER = 'anna@example.test';
@@ -158,6 +160,12 @@ final class TimeEdgesTest extends TestCase
         $guest = $this->fixture->database->fetchOne("SELECT id FROM bookings WHERE slot_date = '2026-12-09' AND guest_name IS NOT NULL")?->int('id');
         self::assertNotNull($guest);
         $this->refused($this->owner, sprintf('/gestione/prenotazioni/%d/disdici/', $guest), [], 404);
+        // Anche la settimana dell'orario la dice cominciata, e non la lascia togliere.
+        $week = $this->owner->get('/gestione/orari/settimana/?da=2026-12-07');
+        self::assertSame(200, $week->status);
+        self::assertStringContainsString('<span class="fs-hours__time">18:30<span class="sr-only">, 1 prenotato, cominciata</span></span>', $week->body);
+        self::assertStringNotContainsString('Togli le 18:30 di mercoledì 9 dicembre', $week->body);
+        self::assertStringContainsString('Togli le 20:00 di mercoledì 9 dicembre', $week->body);
     }
 
     public function testTheOpeningInstant(): void

@@ -245,6 +245,21 @@ final class AdminWeekTest extends TestCase
         self::assertStringNotContainsString('Settimana dopo: ', $last->body);
         self::assertStringNotContainsString('Copia questa settimana', $last->body, 'La settimana dopo esce dalla portata.');
         self::assertSame(404, $this->browser->head(self::PAGE . '?da=2037-01-05')->status);
+
+        // La settimana dopo (e la copia) c'è solo se ci sta tutta, fino alla domenica. Nel 2029 la portata finisce sabato
+        // 31 dicembre 2039: la settimana dal 26 ne esce per un giorno solo. Nel 2035 finisce domenica 31 dicembre 2045:
+        // la settimana dal 25 ci sta tutta.
+        foreach (['2029-06-04 08:00:00' => ['2039-12-19', false], '2035-06-04 08:00:00' => ['2045-12-18', true]] as $now => [$monday, $next]) {
+            $fixture = new AccountFixture(now: $now);
+            $browser = $fixture->browser();
+            $fixture->logIn($browser, $fixture->admin()->email->value);
+
+            $page = $browser->get(self::PAGE . '?da=' . $monday);
+
+            self::assertSame(200, $page->status, $now);
+            self::assertSame($next, str_contains($page->body, 'Settimana dopo: '), $now);
+            self::assertSame($next, str_contains($page->body, 'Copia questa settimana'), $now);
+        }
     }
 
     public function testATimeAddedToOneDayAndRemovedAgain(): void
@@ -391,23 +406,28 @@ final class AdminWeekTest extends TestCase
         self::assertSame(DayKind::Closed, $this->fixture->calendar()->plan(self::date('2026-12-09'))->kind);
         self::assertNull($this->fixture->calendar()->plan(self::date('2026-12-09'))->note);
 
-        // Una cliente ha prenotato proprio mentre il titolare chiudeva: la prenotazione resta, e si vede.
+        // Due clienti hanno prenotato proprio mentre il titolare chiudeva, in due fasce: le prenotazioni restano, e si
+        // vedono, contate tutte e due.
         $this->fixture->bookOutsideSchedule($this->fixture->customer('anna@example.test', 'Anna Bianchi'), '2026-12-09', '18:30');
+        $this->fixture->bookOutsideSchedule($this->fixture->customer('luca@example.test', 'Luca Verdi'), '2026-12-09', '07:00');
 
         $day = self::day($this->browser->get(self::PAGE . '?da=2026-12-07')->body, '2026-12-09');
-        self::assertStringContainsString('<span class="sr-only">Mercoledì 9 dicembre: chiuso, una prenotazione fuori dall&#039;orario</span>', $day);
-        self::assertStringContainsString('<span class="fs-tag fs-hours__warn">1 fuori orario</span>', $day);
+        self::assertStringContainsString('<span class="sr-only">Mercoledì 9 dicembre: chiuso, 2 prenotazioni fuori dall&#039;orario</span>', $day);
+        self::assertStringContainsString('<span class="fs-tag fs-hours__warn">2 fuori orario</span>', $day);
         self::assertStringContainsString('<p class="fs-alert__title">Da guardare</p>', $day);
+        self::assertStringContainsString('<p>2 prenotazioni sono in fasce che l&#039;orario non ha più: le trovi in «Chi è prenotato», e da lì le disdici.</p>', $day);
         self::assertStringContainsString('<p class="fs-hours__status">Chiuso tutto il giorno.</p>', $day);
         $roster = $this->browser->get('/gestione/?giorno=2026-12-09')->body;
         self::assertStringContainsString('<span class="fs-tag">Fuori dall&#039;orario</span>', $roster);
         self::assertStringContainsString('Anna Bianchi', $roster);
+        self::assertStringContainsString('Luca Verdi', $roster);
 
-        // Riaperto, le 18:30 tornano nell'orario: la prenotazione è di nuovo in una fascia vera, e nessuno è disdetto.
+        // Riaperto, le 07:00 e le 18:30 tornano nell'orario: le prenotazioni sono di nuovo in fasce vere, e nessuno è disdetto.
         $reopened = $this->browser->post(self::PAGE, ['azione' => 'riapri', 'giorno' => '2026-12-09']);
         self::assertSame('/gestione/orari/settimana/?da=2026-12-07&aperto=2026-12-09&avviso=giorno-riaperto#giorno-2026-12-09', $reopened->header('Location'));
         self::assertSame(DayKind::Week, $this->fixture->calendar()->plan(self::date('2026-12-09'))->kind);
         self::assertSame('1', $this->fixture->seats('2026-12-09', '18:30'));
+        self::assertSame('1', $this->fixture->seats('2026-12-09', '07:00'));
         $after = self::day($this->browser->follow($reopened)->body, '2026-12-09');
         self::assertStringContainsString('<p class="fs-alert__title">Giorno riaperto</p>', $after);
         self::assertStringNotContainsString('fuori orario', $after);

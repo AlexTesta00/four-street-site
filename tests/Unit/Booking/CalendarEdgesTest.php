@@ -25,6 +25,7 @@ use PHPUnit\Framework\TestCase;
  * diventa mai un errore (prima: "Giorno non valido: -0001-12-27" e "Intervallo non valido" fino al 9999).
  */
 #[CoversClass(LocalDate::class)]
+#[CoversClass(BookingCalendar::class)]
 #[CoversClass(ScheduleChange::class)]
 #[CoversClass(ClosureForm::class)]
 #[CoversClass(Month::class)]
@@ -45,6 +46,8 @@ final class CalendarEdgesTest extends TestCase
         self::assertFalse($monday->equals($first));
         self::assertSame('-0001-12-31', $first->addDays(-1)->value);
         self::assertTrue($first->addDays(-1)->isAfter($monday), 'Dentro l\'anno -1 l\'ordine è quello del calendario.');
+        self::assertTrue($first->addDays(-400)->isBefore($monday), 'Anche fra l\'anno -2 e l\'anno -1.');
+        self::assertTrue($monday->isAfter($first->addDays(-400)));
         self::assertSame('-0001', $monday->calendarDay()->format('Y'));
         self::assertSame('0000-01-01', $monday->addDays(5)->value);
     }

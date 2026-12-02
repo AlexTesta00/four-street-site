@@ -6,6 +6,7 @@ namespace FourStreet\Tests\Feature\Booking;
 
 use FourStreet\Application;
 use FourStreet\Booking\BookingModule;
+use FourStreet\Booking\BookingThrottle;
 use FourStreet\Booking\Http\BlockedBookingPage;
 use FourStreet\Booking\Http\ConfirmBookingController;
 use FourStreet\Booking\Http\DayController;
@@ -31,6 +32,7 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(BlockedBookingPage::class)]
 #[CoversClass(SlotSelection::class)]
 #[CoversClass(SlotBooking::class)]
+#[CoversClass(BookingThrottle::class)]
 final class BookingOutcomesTest extends TestCase
 {
     private AccountFixture $fixture;
@@ -330,8 +332,10 @@ final class BookingOutcomesTest extends TestCase
             }
         }
 
-        // Il sessantunesimo, dal sesto cliente che ne ha mandati solo dieci, aspetta.
-        self::assertSame(429, $browser->post('/prenota/conferma/', ['giorno' => '2026-12-09', 'fascia' => '09:30'])->status);
+        // Il sessantunesimo, dal sesto cliente che ne ha mandati solo dieci, aspetta: un quarto d'ora.
+        $blocked = $browser->post('/prenota/conferma/', ['giorno' => '2026-12-09', 'fascia' => '09:30']);
+        self::assertSame(429, $blocked->status);
+        self::assertSame('900', $blocked->header('Retry-After'));
     }
 
     private function book(string $date, string $time): Response

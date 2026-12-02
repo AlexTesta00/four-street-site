@@ -98,4 +98,26 @@ final class BookingHttpValuesTest extends TestCase
         self::assertSame('Prenotazione disdetta', BookingNotice::Cancelled->alert(null)->title);
         self::assertStringContainsString('non è partita', BookingNotice::CancelledWithoutEmail->alert(null)->message);
     }
+
+    /**
+     * @return iterable<string, array{BookingNotice, string, string, string}>
+     */
+    public static function notices(): iterable
+    {
+        yield 'confermata' => [BookingNotice::Booked, 'success', 'Prenotazione confermata', 'Ti abbiamo mandato un\'email con i dettagli e l\'evento da aggiungere al calendario.'];
+        yield 'confermata, senza email' => [BookingNotice::BookedWithoutEmail, 'success', 'Prenotazione confermata', 'L\'email di conferma non è partita, ma la prenotazione vale: la trovi qui sotto.'];
+        yield 'già tua' => [BookingNotice::AlreadyYours, 'info', 'Già prenotata', 'Questa fascia è già prenotata a tuo nome: la trovi qui sotto.'];
+        yield 'disdetta' => [BookingNotice::Cancelled, 'success', 'Prenotazione disdetta', 'Il posto è tornato libero. Ti abbiamo mandato un\'email di conferma.'];
+        yield 'disdetta, senza email' => [BookingNotice::CancelledWithoutEmail, 'success', 'Prenotazione disdetta', 'Il posto è tornato libero. L\'email di conferma della disdetta non è partita.'];
+        yield 'già disdetta' => [BookingNotice::AlreadyCancelled, 'info', 'Già disdetta', 'Questa prenotazione è già disdetta: il posto è tornato libero.'];
+    }
+
+    #[DataProvider('notices')]
+    public function testEveryNoticeStartsWithTheSlotItTalksAbout(BookingNotice $notice, string $tone, string $title, string $text): void
+    {
+        $alert = $notice->alert('Lunedì 7 dicembre alle 18:30');
+
+        self::assertSame([$tone, $title, 'Lunedì 7 dicembre alle 18:30. ' . $text], [$alert->tone, $alert->title, $alert->message]);
+        self::assertSame($text, $notice->alert(null)->message, 'Senza la fascia, il testo da solo.');
+    }
 }

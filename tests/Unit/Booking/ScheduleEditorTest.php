@@ -231,10 +231,13 @@ final class ScheduleEditorTest extends TestCase
     {
         yield 'giorno passato' => ['2026-11-25 08:00:00', static fn(): ScheduleChange => ScheduleChange::close(self::day('2026-11-24'), self::day('2026-11-24'), null), 'Martedì 24 novembre è passato: un giorno passato non si cambia.', false];
         yield 'passato prima di "c\'è già"' => ['2026-12-08 08:00:00', static fn(): ScheduleChange => ScheduleChange::addTime(self::day('2026-12-07'), self::time('18:30')), 'Lunedì 7 dicembre è passato: un giorno passato non si cambia.', false];
+        yield 'già nel giorno' => ['2026-11-25 08:00:00', static fn(): ScheduleChange => ScheduleChange::addTime(self::day('2026-12-07'), self::time('18:30')), 'La fascia delle 18:30 c\'è già.', true];
         yield 'prima dell\'inaugurazione' => ['2026-11-25 08:00:00', static fn(): ScheduleChange => ScheduleChange::close(self::day('2026-12-05'), self::day('2026-12-07'), null), 'Sabato 5 dicembre è prima dell\'inaugurazione (domenica 6 dicembre): quel giorno non ci sono fasce.', false];
         yield 'prima dell\'ora d\'inaugurazione' => ['2026-11-25 08:00:00', static fn(): ScheduleChange => ScheduleChange::addTime(self::day('2026-12-06'), self::time('10:00')), 'Le fasce cominciano dall\'inaugurazione, domenica 6 dicembre alle 15:00.', true];
         yield 'oltre la portata' => ['2026-11-25 08:00:00', static fn(): ScheduleChange => ScheduleChange::addTime(self::day('2037-01-05'), self::time('21:00')), 'Quel giorno è troppo lontano: il pannello arriva a dieci anni da oggi.', false];
         yield 'fascia di oggi già cominciata' => ['2026-12-07 07:30:00', static fn(): ScheduleChange => ScheduleChange::removeTime(self::day('2026-12-07'), self::time('07:00')), 'La fascia delle 07:00 di oggi è già cominciata: non si toglie più.', true];
+        yield 'fascia di oggi che comincia adesso' => ['2026-12-07 09:30:00', static fn(): ScheduleChange => ScheduleChange::removeTime(self::day('2026-12-07'), self::time('09:30')), 'La fascia delle 09:30 di oggi è già cominciata: non si toglie più.', true];
+        yield 'chiudere oggi quando la prima fascia comincia adesso' => ['2026-12-07 07:00:00', static fn(): ScheduleChange => ScheduleChange::close(self::day('2026-12-07'), self::day('2026-12-07'), null), 'Oggi la fascia delle 07:00 è già cominciata: oggi non si chiude più. Chiudi da domani, oppure togli una per una le fasce di oggi che restano.', false];
         yield 'fascia di oggi già passata' => ['2026-12-07 12:00:00', static fn(): ScheduleChange => ScheduleChange::addTime(self::day('2026-12-07'), self::time('11:00')), 'Oggi le 11:00 sono già passate: si aggiungono solo fasce che devono ancora cominciare.', true];
         yield 'chiudere oggi a giornata cominciata' => ['2026-12-07 07:30:00', static fn(): ScheduleChange => ScheduleChange::close(self::day('2026-12-07'), self::day('2026-12-08'), null), 'Oggi la fascia delle 07:00 è già cominciata: oggi non si chiude più. Chiudi da domani, oppure togli una per una le fasce di oggi che restano.', false];
         yield 'sovrapposte' => ['2026-11-25 08:00:00', static fn(): ScheduleChange => ScheduleChange::addTime(self::day('2026-12-07'), self::time('19:00')), 'Le fasce delle 18:30 e delle 19:00 si sovrappongono: ogni fascia dura 60 minuti.', true];
@@ -290,6 +293,46 @@ final class ScheduleEditorTest extends TestCase
         self::assertSame(DayKind::Changed, $this->schedule->day(self::day('2026-12-09'))->kind);
     }
 
+    public function testGoingBackToTheWeekTodayKeepsTheSlotsThatHaveStarted(): void
+    {
+        // Mercoledì 9 dicembre ha un orario suo, con le 21:00 in più.
+        $this->clock->moveTo('2026-12-08 08:00:00');
+        $editor = $this->editor();
+        self::assertSame(ChangeStatus::Applied, $editor->apply($this->staff, ScheduleChange::addTime(self::day('2026-12-09'), self::time('21:00')))->status);
+
+        // Alle 10:00 del 9 le 07:00 e le 09:30 sono cominciate e restano; il resto segue la settimana tipo, senza le 21:00.
+        $this->clock->moveTo('2026-12-09 10:00:00');
+        self::assertSame(ChangeStatus::Applied, $editor->apply($this->staff, ScheduleChange::backToWeek(self::day('2026-12-09')))->status);
+
+        self::assertSame(['07:00', '09:30', '12:30', '17:30', '18:30', '20:00'], $this->times('2026-12-09'));
+        self::assertSame(DayKind::Week, $this->schedule->day(self::day('2026-12-09'))->kind, 'Uguale alla settimana tipo: torna a seguirla.');
+    }
+
+    public function testASlotCanStartRightAtTheOpening(): void
+    {
+        $outcome = $this->editor()->apply($this->staff, ScheduleChange::addTime(self::day('2026-12-06'), self::time('15:00')));
+
+        self::assertSame(ChangeStatus::Applied, $outcome->status);
+        self::assertSame(['15:00'], $this->times('2026-12-06'));
+    }
+
+    public function testClosingTodayLeavesTheBookingThatIsStartingRightNow(): void
+    {
+        // Mercoledì 9 dicembre ha soltanto le 18:30; una prenotazione arrivata alle 13:45, fuori dall'orario, comincia adesso.
+        $this->schedule->saveDay(self::day('2026-12-09'), false, [self::time('18:30')], null, $this->staff->id, $this->clock->now());
+        $starting = $this->bookOutside($this->user('anna@example.test', 'Anna Bianchi'), '2026-12-09', '13:45');
+        $this->clock->moveTo('2026-12-09 13:45:00');
+        $editor = $this->editor();
+
+        $change = ScheduleChange::close(self::day('2026-12-09'), self::day('2026-12-09'), null);
+        self::assertSame('', $editor->plan($change)->fingerprint(), 'Già cominciata: non è fra quelle da disdire.');
+        self::assertSame(ChangeStatus::Applied, $editor->apply($this->staff, $change)->status);
+
+        self::assertTrue($this->schedule->day(self::day('2026-12-09'))->isClosed());
+        self::assertSame(1, $this->active($starting));
+        self::assertSame([], $this->mailer->sent);
+    }
+
     public function testTheOpeningDayReopensWithTheWeekEvenIfItStartsLater(): void
     {
         $editor = $this->editor();
@@ -322,6 +365,24 @@ final class ScheduleEditorTest extends TestCase
         self::assertSame('corso', $this->schedule->day(self::day('2026-12-15'))->note);
         self::assertSame(['07:00', '09:30', '12:30', '17:30', '18:30', '20:00', '21:00'], $this->times('2026-12-16'));
         self::assertSame(DayKind::Week, $this->schedule->day(self::day('2026-12-14'))->kind);
+    }
+
+    public function testCopyingAWeekLeavesTheDaysInBetweenThatStayTheSame(): void
+    {
+        $editor = $this->editor();
+        self::assertSame(ChangeStatus::Applied, $editor->apply($this->staff, ScheduleChange::close(self::day('2026-12-08'), self::day('2026-12-08'), null))->status);
+        self::assertSame(ChangeStatus::Applied, $editor->apply($this->staff, ScheduleChange::addTime(self::day('2026-12-10'), self::time('21:00')))->status);
+        // Mercoledì 16, fra i due giorni che cambiano, resta com'è: e la prenotazione di quel giorno pure.
+        $between = $this->book($this->user('anna@example.test', 'Anna Bianchi'), '2026-12-16', '07:00');
+
+        $copy = ScheduleChange::copyWeek(self::day('2026-12-07'));
+        $plan = $editor->plan($copy);
+        self::assertSame(['2026-12-15', '2026-12-17'], array_map(static fn(DayWrite $day): string => $day->date->value, $plan->days));
+        self::assertSame('', $plan->fingerprint());
+
+        self::assertSame(ChangeStatus::Applied, $editor->apply($this->staff, $copy)->status);
+        self::assertSame(1, $this->active($between));
+        self::assertSame(['07:00', '09:30', '12:30', '17:30', '18:30', '20:00', '21:00'], $this->times('2026-12-17'));
     }
 
     public function testACancellationStandsEvenIfTheEmailsDoNotLeaveAndAfterTwoFailuresTheRestStayPending(): void

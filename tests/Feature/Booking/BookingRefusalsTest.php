@@ -6,6 +6,7 @@ namespace FourStreet\Tests\Feature\Booking;
 
 use FourStreet\Application;
 use FourStreet\Booking\BookingCancellation;
+use FourStreet\Booking\BookingModule;
 use FourStreet\Booking\Http\CancelBookingController;
 use FourStreet\Booking\Http\ConfirmBookingController;
 use FourStreet\Booking\SlotBooking;
@@ -30,6 +31,7 @@ use PHPUnit\Framework\TestCase;
  */
 #[Group('database')]
 #[CoversClass(Application::class)]
+#[CoversClass(BookingModule::class)]
 #[CoversClass(ConfirmBookingController::class)]
 #[CoversClass(CancelBookingController::class)]
 #[CoversClass(SlotBooking::class)]
@@ -112,11 +114,37 @@ final class BookingRefusalsTest extends TestCase
         $this->fixture->clock->travel('+16 minutes');
         $this->changed('/gestione/impostazioni/', ['prenotazioni' => 'spente', 'giorni-prenotabili' => '14', 'chiusura-prenotazioni' => '0', 'chiusura-disdette' => '0', 'prenotazioni-future' => '2']);
         $this->refused($this->customer, '/prenota/conferma/', ['giorno' => '2026-12-17', 'fascia' => '07:00'], 503);
+        $soon = $this->customer->get('/prenota/');
+        self::assertSame(503, $soon->status, 'Anche la pagina delle fasce.');
+        self::assertStringContainsString('Prenotazioni presto.</h1>', $soon->body);
 
         // La disdetta della palestra: il cliente non la disdice di nuovo.
         $this->fixture->clock->moveTo('2026-12-07 09:00:00');
         self::assertSame(303, $this->owner->post(sprintf('/gestione/prenotazioni/%d/disdici/', $thursday))->status);
         $this->refused($this->customer, sprintf('/account/prenotazioni/%d/disdici/', $thursday), [], 404);
+    }
+
+    public function testTooManyAttemptsKeepTheCancellationPageAndTheBooking(): void
+    {
+        // Una prenotazione, poi undici invii sbagliati: la disdetta è il tredicesimo in un quarto d'ora, oltre il limite.
+        $id = $this->booked('2026-12-09', '18:30');
+        for ($attempt = 1; $attempt <= 11; ++$attempt) {
+            self::assertSame(404, $this->customer->post('/prenota/conferma/', ['giorno' => '2026-12-09', 'fascia' => '08:00'])->status);
+        }
+
+        $throttled = $this->refused($this->customer, sprintf('/account/prenotazioni/%d/disdici/', $id), [], 429, 'Troppi tentativi in poco tempo. Riprova tra 15 minuti.');
+        self::assertSame('900', $throttled->header('Retry-After'));
+        self::assertStringContainsString('Disdici la prenotazione?</h1>', $throttled->body, 'La stessa pagina di conferma, con l\'avviso.');
+        self::assertStringContainsString('<input type="hidden" name="csrf" value="' . $this->customer->csrfToken() . '">', $throttled->body);
+
+        // L'avviso non dice nulla delle prenotazioni degli altri.
+        $other = $this->fixture->book($this->fixture->user(self::OTHER), '2026-12-14', '07:00');
+        $this->refused($this->customer, sprintf('/account/prenotazioni/%d/disdici/', $other->id), [], 404);
+
+        // Un quarto d'ora dopo la disdetta passa.
+        $this->fixture->clock->travel('+15 minutes');
+        self::assertSame(303, $this->customer->post(sprintf('/account/prenotazioni/%d/disdici/', $id))->status);
+        self::assertSame('', $this->fixture->seats('2026-12-09', '18:30'));
     }
 
     public function testEveryRefusalOfTheOwnerWritesNothingAndSendsNothing(): void

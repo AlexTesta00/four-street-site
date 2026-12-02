@@ -158,6 +158,7 @@ final class CalendarValuesTest extends TestCase
         yield 'con l\'accento' => ['lunedì', Weekday::Monday];
         yield 'senza accento' => ['venerdi', Weekday::Friday];
         yield 'in maiuscolo' => ['Mercoledì', Weekday::Wednesday];
+        yield 'tutto in maiuscolo, accento compreso' => ['LUNEDÌ', Weekday::Monday];
         yield 'con gli spazi' => [' sabato ', Weekday::Saturday];
         yield 'domenica' => ['domenica', Weekday::Sunday];
         yield 'abbreviato' => ['lun', null];

@@ -89,6 +89,7 @@ final class BookingRulesTest extends TestCase
         $rules = self::rules(['closed_dates' => ['2026-12-25', '2027-01-01']]);
 
         self::assertTrue($rules->isClosedOn(LocalDate::tryFrom('2026-12-25') ?? self::fail()));
+        self::assertTrue($rules->isClosedOn(LocalDate::tryFrom('2027-01-01') ?? self::fail()), 'Vale ogni giorno dell\'elenco, non solo il primo.');
         self::assertFalse($rules->isClosedOn(LocalDate::tryFrom('2026-12-24') ?? self::fail()));
     }
 
@@ -103,6 +104,7 @@ final class BookingRulesTest extends TestCase
         yield 'un\'ora' => [60, 'fino a un\'ora prima dell\'inizio'];
         yield 'novanta minuti' => [90, 'fino a 90 minuti prima dell\'inizio'];
         yield 'un giorno' => [1440, 'fino a 24 ore prima dell\'inizio'];
+        yield 'una settimana, il massimo' => [10080, 'fino a 168 ore prima dell\'inizio'];
     }
 
     #[DataProvider('deadlines')]
@@ -146,6 +148,7 @@ final class BookingRulesTest extends TestCase
         yield 'fascia ripetuta' => [['schedule' => [...$week, 'sabato' => ['18:30', '18:30']]], '"booking.schedule.sabato" ha la stessa fascia due volte (trovato: "18:30")'];
         yield 'fasce sovrapposte' => [['schedule' => [...$week, 'sabato' => ['18:30', '18:00']]], '"booking.schedule.sabato" ha due fasce che si sovrappongono, alle 18:00 e alle 18:30: ogni fascia dura 60 minuti (slot_minutes) (trovato: "18:30")'];
         yield 'fascia oltre la mezzanotte' => [['schedule' => [...$week, 'sabato' => ['23:30']]], '"booking.schedule.sabato" ha una fascia che finisce dopo la mezzanotte: ogni fascia dura 60 minuti (slot_minutes) (trovato: "23:30")'];
+        yield 'fascia che sfora la mezzanotte di cinque minuti' => [['schedule' => [...$week, 'sabato' => ['23:05']]], '"booking.schedule.sabato" ha una fascia che finisce dopo la mezzanotte: ogni fascia dura 60 minuti (slot_minutes) (trovato: "23:05")'];
         yield 'fasce troppo vicine per la durata' => [['slot_minutes' => 90, 'schedule' => [...$week]], '"booking.schedule.lunedì" ha due fasce che si sovrappongono, alle 17:30 e alle 18:30: ogni fascia dura 90 minuti'];
     }
 

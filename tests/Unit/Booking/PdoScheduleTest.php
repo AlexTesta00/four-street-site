@@ -21,6 +21,7 @@ use FourStreet\Tests\Support\MovableClock;
 use FourStreet\Tests\Support\SiteFixture;
 use FourStreet\Tests\Support\TestDatabase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -69,6 +70,15 @@ final class PdoScheduleTest extends TestCase
         self::assertSame(0, $this->rows('schedule_weekly_slots'), 'Leggere non copia nulla.');
     }
 
+    public function testTheClosedDatesOfTheFileComeInTheOrderOfTheCalendar(): void
+    {
+        $file = SiteFixture::config(['booking' => SiteFixture::booking(['closed_dates' => ['2026-12-24', '2026-12-08', '2026-12-31']])])->booking;
+
+        $closures = (new PdoSchedule($this->database, $file))->closuresFrom(self::day('2026-12-01'));
+
+        self::assertSame(['2026-12-08', '2026-12-24', '2026-12-31'], array_map(static fn(DayPlan $day): string => $day->date->value, $closures), 'Nel file sono alla rinfusa.');
+    }
+
     public function testTheFirstChangeCopiesTheFileIntoTheDatabase(): void
     {
         $schedule = $this->schedule();
@@ -114,6 +124,7 @@ final class PdoScheduleTest extends TestCase
         $schedule->saveWeekday(Weekday::Monday, self::times('09:30', '18:30', '21:00'), $tomorrow, null, $this->clock->now());
 
         self::assertSame(['09:30', '18:30', '21:00'], self::values($schedule->week()->on(Weekday::Monday)));
+        self::assertSame(7, $this->rows('schedule_weekly_slots', 'weekday = 1'), 'Le fasce che restano tengono la loro riga: le sei del file e le 21:00.');
         self::assertSame(['09:30', '18:30', '21:00'], self::values($schedule->day(self::day('2026-12-07'))->times));
         self::assertSame(['07:00', '09:30', '12:30', '17:30', '18:30', '20:00'], self::values($schedule->day(self::day('2026-11-23'))->times), 'Un lunedì passato resta com\'era.');
         self::assertSame(['07:00', '09:30', '12:30', '17:30', '18:30', '20:00'], self::values($schedule->day(self::day('2026-12-15'))->times), 'Il martedì non cambia.');
@@ -137,20 +148,39 @@ final class PdoScheduleTest extends TestCase
         $schedule->saveDay(self::day('2026-12-09'), true, [], null, null, $this->clock->now());
         self::assertTrue($schedule->day(self::day('2026-12-09'))->isClosed());
 
-        // Un'altra richiesta riapre il giorno: questa vede ancora l'orario che ha letto, finché non lo dimentica.
+        // Un'altra richiesta riapre il giorno e ne chiude un altro dello stesso mese: questa vede ancora l'orario che ha
+        // letto (tutto il mese insieme), finché non lo dimentica.
         $this->database->execute("DELETE FROM schedule_days WHERE slot_date = '2026-12-09'");
+        $this->database->execute("INSERT INTO schedule_days (slot_date, closed, note, updated_by, updated_at) VALUES ('2026-12-31', 1, NULL, NULL, '2026-11-25 07:00:00')");
         self::assertTrue($schedule->day(self::day('2026-12-09'))->isClosed());
-        self::assertTrue($schedule->day(self::day('2026-12-31'))->kind === DayKind::Week, 'Un altro giorno dello stesso mese: già letto con il mese.');
+        self::assertSame(DayKind::Week, $schedule->day(self::day('2026-12-31'))->kind, 'Un altro giorno dello stesso mese: già letto con il mese.');
         $schedule->forget();
         self::assertFalse($schedule->day(self::day('2026-12-09'))->isClosed());
+        self::assertTrue($schedule->day(self::day('2026-12-31'))->isClosed());
 
-        // Il blocco dell'orario (la prima istruzione di una modifica) dimentica anche lui.
+        // Il blocco dell'orario (la prima istruzione di una modifica) dimentica anche lui: dopo, dentro la stessa
+        // transazione, si legge l'orario di adesso.
         $schedule->day(self::day('2026-12-09'));
         $this->database->execute("INSERT INTO schedule_days (slot_date, closed, note, updated_by, updated_at) VALUES ('2026-12-09', 1, NULL, NULL, '2026-11-25 07:00:00')");
         $schedule->transaction(function () use ($schedule): void {
             $schedule->lock($this->clock->now());
+            self::assertTrue($schedule->day(self::day('2026-12-09'))->isClosed());
         });
-        self::assertTrue($schedule->day(self::day('2026-12-09'))->isClosed());
+    }
+
+    public function testAChangeRereadsWhereTheScheduleIsEvenIfAnotherRequestMovedItInTheMeanTime(): void
+    {
+        // Questa richiesta ha letto l'orario quando era ancora quello del file; un'altra lo porta nel database.
+        $stale = $this->schedule();
+        self::assertFalse($stale->isInDatabase());
+        $this->schedule()->saveDay(self::day('2026-12-09'), true, [], null, null, $this->clock->now());
+
+        // La sua modifica rilegge e trova l'orario già nel database: nessun conflitto, nessuna copia ripetuta.
+        $stale->saveDay(self::day('2026-12-10'), true, [], null, null, $this->clock->now());
+
+        self::assertTrue($stale->day(self::day('2026-12-09'))->isClosed());
+        self::assertTrue($stale->day(self::day('2026-12-10'))->isClosed());
+        self::assertSame(36, $this->rows('schedule_weekly_slots'));
     }
 
     public function testAnAbortedTransactionForgetsWhatItRead(): void
@@ -194,13 +224,43 @@ final class PdoScheduleTest extends TestCase
         self::assertSame(20, $off->rules()->daysAhead);
     }
 
-    public function testARuleThePanelNeverWritesIsAnError(): void
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function rulesThePanelNeverWrites(): iterable
     {
-        $this->database->execute("INSERT INTO booking_settings (name, value, updated_by, updated_at) VALUES ('days_ahead', '99', NULL, '2026-11-25 07:00:00')");
+        yield 'giorni oltre il massimo' => ['days_ahead', '99'];
+        yield 'giorni con la virgola' => ['days_ahead', '14.0'];
+        yield 'minuti negativi' => ['cancel_closes_minutes_before', '-5'];
+        yield 'interruttore a parole' => ['online', 'true'];
+        yield 'nessuna prenotazione futura' => ['max_upcoming', '0'];
+    }
+
+    #[DataProvider('rulesThePanelNeverWrites')]
+    public function testARuleThePanelNeverWritesIsAnError(string $name, string $value): void
+    {
+        $this->database->execute(
+            "INSERT INTO booking_settings (name, value, updated_by, updated_at) VALUES (:name, :value, NULL, '2026-11-25 07:00:00')",
+            ['name' => $name, 'value' => $value],
+        );
 
         $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage(sprintf('Impostazione "%s" non valida nel database.', $name));
 
         $this->schedule()->rules();
+    }
+
+    public function testATimeThePanelNeverWritesIsAnError(): void
+    {
+        $schedule = $this->schedule();
+        $schedule->saveWeekday(Weekday::Monday, self::times('09:30'), self::day('2026-11-26'), null, $this->clock->now());
+        $this->database->execute("INSERT INTO schedule_weekly_slots (weekday, slot_time, valid_from, valid_until) VALUES (2, '25:00', NULL, NULL)");
+        $schedule->forget();
+
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('Orario non valido nel database: "25:00".');
+
+        $schedule->week();
     }
 
     public function testTheCalendarReadsTheScheduleFromTheDatabase(): void
