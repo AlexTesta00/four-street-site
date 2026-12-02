@@ -36,10 +36,4 @@ final readonly class WeekSheet
     {
         return !$this->today->isBefore($this->monday) && !$this->today->isAfter($this->sunday());
     }
-
-    /** Il lunedì della settimana di oggi. */
-    public function currentMonday(): LocalDate
-    {
-        return $this->today->addDays(1 - $this->today->weekday()->value);
-    }
 }

@@ -410,9 +410,6 @@ final readonly class ScheduleEditor
      */
     private function affected(ChangePlan $plan, DateTimeImmutable $now): array
     {
-        if ($plan->weekday !== null) {
-            return $this->affectedByWeekday($plan->weekday, $now);
-        }
         if ($plan->days === []) {
             return [];
         }

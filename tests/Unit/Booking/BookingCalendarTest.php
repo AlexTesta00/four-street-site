@@ -78,9 +78,6 @@ final class BookingCalendarTest extends TestCase
         self::assertSame('2026-12-14 18:30', $monday[4]->key());
         self::assertSame('2026-12-14T18:30:00+01:00', $monday[4]->startsAt->format(DATE_ATOM));
         self::assertSame('2026-12-14T19:30:00+01:00', $monday[4]->endsAt->format(DATE_ATOM));
-        self::assertTrue($monday[4]->is(self::day('2026-12-14'), self::time('18:30')));
-        self::assertFalse($monday[4]->is(self::day('2026-12-14'), self::time('20:00')), 'Lo stesso giorno, un\'altra ora.');
-        self::assertFalse($monday[4]->is(self::day('2026-12-15'), self::time('18:30')), 'La stessa ora, un altro giorno.');
         self::assertSame([], $calendar->slotsOn(self::day('2026-12-13')), 'La domenica è chiusa.');
         self::assertNull($calendar->slot(self::day('2026-12-14'), self::time('08:00')));
         self::assertSame('2026-12-14 07:00', $calendar->slot(self::day('2026-12-14'), self::time('07:00'))?->key());

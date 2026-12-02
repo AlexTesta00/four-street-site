@@ -33,9 +33,4 @@ final readonly class ScheduledSlot
     {
         return $date->value . ' ' . $time->value;
     }
-
-    public function is(LocalDate $date, SlotTime $time): bool
-    {
-        return $this->date->equals($date) && $this->time->equals($time);
-    }
 }
